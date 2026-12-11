@@ -1,15 +1,16 @@
-//! BGW Information-Theoretic Multi-Party Computation (IT-MPC) over OTP + Carter-Wegman Channels.
+//! BGW Multi-Party Computation (IT-MPC) over Single-Use OTP + Universal MAC Channels.
 //!
-//! ZERO encryption assumptions! Every share exchanged between parties travels over a dedicated
-//! Shannon-perfect single-use `OtpTape` authenticated by a single-use Carter-Wegman MAC.
+//! Zero computational encryption assumptions when paired with a true hardware QRNG/DI-QKD
+//! [`EntropySource`] and physical OTP pads; on commodity PCs [`OsEntropy`] (`/dev/urandom`)
+//! supplies computational OS entropy without a user-space PRG bottleneck.
 //!
-//! Guarantees:
-//! - Any coalition of <= t compromised nodes (with n >= 2t + 1) holds STRICTLY 0 BITS of
-//!   information about any secret, even against unbounded computational power.
-//! - Nullifies Harvest Now, Decrypt Later (HNDL): recording every wire frame and dumping <= t
-//!   nodes reveals 0 bits mathematically.
+//! Guarantees (conditioned on true random polynomial coefficients & OTP pads):
+//! - Any coalition of <= t compromised nodes (with n >= 2t + 1) holds 0 bits of information about
+//!   any secret, even against unbounded computational power.
+//! - Mitigates Harvest Now, Decrypt Later (HNDL): recording wire frames and dumping <= t nodes
+//!   reveals nothing about the shared secret.
 
-use lc_minicrypt::entropy::ShakeRng;
+use lc_minicrypt::entropy::EntropySource;
 use lc_minicrypt::field::{Fp, eval_poly, lagrange_eval, lagrange_weights_at_zero};
 use lc_quantum::otp::{OtpError, OtpTape};
 
@@ -21,7 +22,7 @@ pub struct Share {
     pub value: Fp,
 }
 
-/// Pairwise Shannon-perfect OTP+Carter-Wegman communication fabric connecting `n` MPC nodes.
+/// Pairwise OTP + single-use MAC communication fabric connecting `n` MPC nodes.
 /// Every directed link `(from -> to)` owns paired single-use send/receive `OtpTape`s.
 pub struct OtpMesh {
     pub num_parties: usize,
@@ -99,10 +100,15 @@ impl OtpMesh {
     }
 }
 
-/// Generates `(t, n)` Shamir secret shares of `secret` over Goldilocks F_p.
+/// Generates `(t, n)` Shamir secret shares of `secret` over Goldilocks F_p using any [`EntropySource`].
 /// Degree of random sharing polynomial is `t`; any `t + 1` shares reconstruct `secret`,
-/// while any `<= t` shares contain strictly 0 bits of information.
-pub fn shamir_share(secret: Fp, n: usize, t: usize, rng: &mut ShakeRng) -> Vec<Share> {
+/// while any `<= t` shares contain 0 bits of information when `rng` supplies independent randomness.
+pub fn shamir_share<E: EntropySource + ?Sized>(
+    secret: Fp,
+    n: usize,
+    t: usize,
+    rng: &mut E,
+) -> Vec<Share> {
     assert!(n >= 2 * t + 1, "BGW requires n >= 2t + 1 (got n={n}, t={t})");
     let mut coeffs = Vec::with_capacity(t + 1);
     coeffs.push(secret);
@@ -206,7 +212,11 @@ pub fn reconstruct_verified_byzantine(
 /// Proactive Secret-Sharing Refresh (defeats mobile adversaries compromising nodes sequentially!).
 /// Adds a fresh random degree-`t` sharing of ZERO (`0`) to every party's share:
 /// secret `S` stays identical, yet old stolen shares become mathematically useless!
-pub fn proactive_refresh_shares(shares: &[Share], t: usize, rng: &mut ShakeRng) -> Vec<Share> {
+pub fn proactive_refresh_shares<E: EntropySource + ?Sized>(
+    shares: &[Share],
+    t: usize,
+    rng: &mut E,
+) -> Vec<Share> {
     let zero_shares = shamir_share(Fp::ZERO, shares.len(), t, rng);
     mpc_add(shares, &zero_shares)
 }
@@ -266,16 +276,16 @@ pub fn mpc_scale(a: &[Share], c: Fp) -> Vec<Share> {
 /// Protocol (Ben-Or, Goldwasser, Wigderson 1988, simplified Gennaro-Rabin-Rabin degree reduction):
 ///   1. Each party `i` computes local product `d_i = a_i * b_i` (lies on a degree-2t polynomial).
 ///   2. Each party `i` creates a fresh degree-t Shamir sharing `h_i(1..=n)` of `d_i` and transmits
-///      `h_i(j)` to every party `j` over the Shannon-perfect `OtpMesh`.
+///      `h_i(j)` to every party `j` over the `OtpMesh`.
 ///   3. Each party `j` computes `c_j = sum_{i=1..n} lambda_i * h_i(j)` using public Lagrange
 ///      recombination weights `lambda_i` at `0`.
-///   Result: fresh degree-t shares of `a * b` with STRICTLY ZERO BITS leaked to any <= t coalition!
-pub fn bgw_multiply(
+///   Result: fresh degree-t shares of `a * b` leaking 0 bits to any <= t coalition (given true OTP/QRNG).
+pub fn bgw_multiply<E: EntropySource + ?Sized>(
     mesh: &mut OtpMesh,
     a: &[Share],
     b: &[Share],
     t: usize,
-    rng: &mut ShakeRng,
+    rng: &mut E,
 ) -> Result<Vec<Share>, OtpError> {
     let n = mesh.num_parties;
     assert_eq!(a.len(), n);
@@ -365,6 +375,7 @@ pub fn construct_consistent_world_for_any_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lc_minicrypt::entropy::{OsEntropy, ShakeRng};
 
     fn test_mesh(n: usize, bytes_per_link: usize, rng: &mut ShakeRng) -> OtpMesh {
         OtpMesh::from_tape_factory(n, |_i, _j| {
@@ -404,5 +415,11 @@ mod tests {
             assert_eq!(alt_world[1], stolen[1]);
             assert_eq!(shamir_reconstruct(&alt_world[..3]), fake);
         }
+        // Direct OsEntropy sharing (bypasses 64-byte ShakeRng DRBG bottleneck)
+        let os_shares = shamir_share(secret_a, n, t, &mut OsEntropy);
+        assert_eq!(shamir_reconstruct(&os_shares[..3]), secret_a);
+        let (rec, liars) = reconstruct_verified_byzantine(&os_shares, t).unwrap();
+        assert_eq!(rec, secret_a);
+        assert!(liars.is_empty());
     }
 }

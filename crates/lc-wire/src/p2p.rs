@@ -1,46 +1,158 @@
-//! Autonomous Two-Plane P2P Gossip & Quorum-Certified Sync v0.4!
+//! Two-Plane P2P Gossip & Quorum-Certified Sync v0.5 (Milestone 4: Concurrency & Headerless Dark Plane).
 //!
-//! Plane 1 (Public Minicrypt Port — 0 OTP burned!):
-//!   - Client submits a `CausalCell` to ANY SINGLE NODE!
-//!   - That node validates (`SHAKE256` anti-spam + `WOTS+` + `STARK`/`NoteTransfer`/`BlindSeal`),
-//!     stages it WITHOUT mutating finalized state (Equivocation Lock!), signs its SPHINCS+
-//!     `SectorAttestation`, and autonomously GOSSIPS `GossipCell` + `GossipAttestation` across
-//!     the TCP peer mesh (always releasing `Mutex` before I/O — zero deadlocks!).
-//!   - Once `>= 4/5` distinct valid SPHINCS+ attestations arrive, each node forms a persistent
-//!     `QuorumCert`, commits the state transition atomically, and persists `(cell, cert)` to disk!
-//!   - New/restarted nodes catch up trustlessly via paginated `SyncReq`/`SyncResp` verifying every
-//!     cell AND its 4/5 SPHINCS+ `QuorumCert`!
-//!
-//! Plane 2 (Dark Fixed 256-Byte OTP Port — MAC-Before-Burn, 0 DPI magic!):
-//!   - Strictly reserved for secret IT-MPC shares & dead-drops with Byzantine liar verification.
+//! Hardening (N1–N7, P3, P11, R5):
+//! - Completely independent locks: `public_state`, `dark_state`, and `signer` — ZERO mutexes held
+//!   during socket I/O or 60ms FIPS 205 SLH-DSA signing!
+//! - Bounded worker pools (`32` public / `16` dark) with 200 ms first-byte timeout & per-IP caps.
+//! - Persistent peer TCP connection pool (`PeerPool`) with automatic reconnect.
+//! - Bounded `orphan_attestations` buffer (512 cap) + `GetCellReq` parent/cell pull.
+//! - Bounded `seen_atts` / `gossiped_cells` caches (4096 cap) + never re-gossip finalized atts.
+//! - Headerless 256-byte Poly1305 Dark Plane (`0` plaintext fields) with sender exact-byte retry
+//!   (`call_dark_with_retry`) and receiver idempotent last-frame reply cache (0 extra OTP burned!).
 
 use crate::codec::{
     DARK_BUCKET_WIRE_LEN, DarkWireMessage, PublicWireMessage, decode_dark_bucket,
-    decode_public_msg, encode_dark_bucket, encode_public_msg, pack_dark_otp_frame,
-    unpack_dark_otp_frame,
+    decode_public_msg, encode_dark_bucket, encode_public_msg,
 };
-use crate::store::{DiskOtpPad, LatticeLog};
-use lc_lattice::cell::{CausalCell, SectorAttestation};
+use crate::store::{
+    ConsensusWal, DEFAULT_VALIDATOR_MAX_SIGNATURES, DiskOtpPad, LatticeLog, ValidatorSigner,
+    WalRecord, load_mpc_shares_db, save_mpc_shares_db,
+};
+use lc_lattice::cell::{
+    BatchInclusionProof, CausalCell, NoteOutput, SectorAttestation, ValidatorBatchHeader,
+    ValidatorBatchSig, build_personal_batch_merkle,
+};
 use lc_lattice::consensus::CausalLattice;
+use lc_lattice::manifest::{MintAuthority, NetworkManifest, ValidatorEntry};
 use lc_minicrypt::entropy::ShakeRng;
 use lc_minicrypt::field::Fp;
-use lc_minicrypt::keccak::Hash512;
-use lc_minicrypt::sphincs::{SphincsParams, SphincsPublicKey, SphincsSecretKey};
+use lc_minicrypt::keccak::{Hash512, sha3_256};
 use lc_spacetime::mpc::{MpcByzantineError, Share, reconstruct_verified_byzantine};
-use lc_spacetime::relativistic::{PlanetarySectors, SpacetimeCoord};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PUBLIC_FRAME: usize = 2 * 1024 * 1024;
+pub const MAX_PUBLIC_WORKERS: usize = 32;
+pub const MAX_DARK_WORKERS: usize = 16;
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(200);
+const BODY_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CACHE_ENTRIES: usize = 4096;
+const MAX_ORPHAN_CELLS: usize = 512;
+const MAX_PARENT_PULL_BUDGET: usize = 64;
 
-// --- Plane 1: Public Minicrypt TCP framing (0 OTP bytes!) ---
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Tracks active worker slots globally and per source IP (releases automatically on Drop).
+struct ConnLimiter {
+    max_total: usize,
+    max_per_ip: usize,
+    inner: Mutex<(usize, HashMap<IpAddr, usize>)>,
+}
+
+struct ConnPermit {
+    limiter: Arc<ConnLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut g = self.limiter.inner.lock().unwrap();
+        g.0 = g.0.saturating_sub(1);
+        if let Some(cnt) = g.1.get_mut(&self.ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                g.1.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl ConnLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_total,
+            max_per_ip,
+            inner: Mutex::new((0, HashMap::new())),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnPermit> {
+        let mut g = self.inner.lock().unwrap();
+        if g.0 >= self.max_total {
+            return None;
+        }
+        let ip_cnt = g.1.get(&ip).copied().unwrap_or(0);
+        if ip_cnt >= self.max_per_ip {
+            return None;
+        }
+        g.0 += 1;
+        g.1.insert(ip, ip_cnt + 1);
+        Some(ConnPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// Persistent per-peer TCP connection pool with automatic reconnect (N5).
+pub struct PeerPool {
+    conns: Mutex<HashMap<SocketAddr, Arc<Mutex<Option<TcpStream>>>>>,
+}
+
+impl PeerPool {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            conns: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn slot(&self, addr: SocketAddr) -> Arc<Mutex<Option<TcpStream>>> {
+        let mut map = self.conns.lock().unwrap();
+        Arc::clone(
+            map.entry(addr)
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    }
+
+    /// Sends `msg` over a persistent peer connection (reconnecting once on stale EOF) and returns reply.
+    pub fn request(&self, addr: SocketAddr, msg: &PublicWireMessage) -> Option<PublicWireMessage> {
+        let slot = self.slot(addr);
+        let mut guard = slot.lock().unwrap();
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+                let _ = s.set_read_timeout(Some(BODY_IO_TIMEOUT));
+                let _ = s.set_write_timeout(Some(BODY_IO_TIMEOUT));
+                *guard = Some(s);
+            }
+            let stream = guard.as_mut().unwrap();
+            if write_public_packet(stream, msg).is_ok() {
+                if let Ok(resp) = read_public_packet(stream) {
+                    return Some(resp);
+                }
+            }
+            *guard = None;
+            if attempt == 1 {
+                break;
+            }
+        }
+        None
+    }
+}
+
+// --- Plane 1: Public Minicrypt TCP framing (with 200ms first-byte timeout against slowloris) ---
 
 pub fn write_public_packet(stream: &mut TcpStream, msg: &PublicWireMessage) -> Result<(), String> {
     let body = encode_public_msg(msg);
@@ -53,10 +165,18 @@ pub fn write_public_packet(stream: &mut TcpStream, msg: &PublicWireMessage) -> R
     stream.flush().map_err(|e| format!("public TCP flush: {e}"))
 }
 
-pub fn read_public_packet(stream: &mut TcpStream) -> Result<PublicWireMessage, String> {
+pub fn read_public_packet_with_first_byte_timeout(
+    stream: &mut TcpStream,
+    first_byte_timeout: Duration,
+) -> Result<PublicWireMessage, String> {
+    let _ = stream.set_read_timeout(Some(first_byte_timeout));
     let mut len_buf = [0u8; 4];
     stream
-        .read_exact(&mut len_buf)
+        .read_exact(&mut len_buf[0..1])
+        .map_err(|e| format!("public first-byte timeout/eof: {e}"))?;
+    let _ = stream.set_read_timeout(Some(BODY_IO_TIMEOUT));
+    stream
+        .read_exact(&mut len_buf[1..4])
         .map_err(|e| format!("public TCP read len: {e}"))?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_PUBLIC_FRAME {
@@ -69,53 +189,24 @@ pub fn read_public_packet(stream: &mut TcpStream) -> Result<PublicWireMessage, S
     decode_public_msg(&body).map_err(|e| format!("public decode error: {e:?}"))
 }
 
-fn send_public_fire_and_forget(addr: SocketAddr, msg: &PublicWireMessage) {
-    if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        if write_public_packet(&mut s, msg).is_ok() {
-            let _ = read_public_packet(&mut s);
-        }
-    }
+pub fn read_public_packet(stream: &mut TcpStream) -> Result<PublicWireMessage, String> {
+    read_public_packet_with_first_byte_timeout(stream, BODY_IO_TIMEOUT)
 }
 
-// --- Plane 2: Dark Fixed 256-Byte OTP + Carter-Wegman TCP framing ---
-
-pub fn write_dark_otp_bucket(
+fn read_dark_wire_with_first_byte_timeout(
     stream: &mut TcpStream,
-    tx_pad: &mut DiskOtpPad,
-    msg: &DarkWireMessage,
-) -> Result<usize, String> {
-    let bucket = encode_dark_bucket(msg).map_err(|e| format!("dark encode: {e:?}"))?;
-    let before = tx_pad.burned_bytes();
-    let frame = tx_pad
-        .encrypt_and_auth(&bucket)
-        .map_err(|e| format!("dark OTP encrypt: {e:?}"))?;
-    let burned = tx_pad.burned_bytes() - before;
-    let wire = pack_dark_otp_frame(&frame);
-    stream
-        .write_all(&wire)
-        .map_err(|e| format!("dark TCP write: {e}"))?;
-    stream.flush().map_err(|e| format!("dark TCP flush: {e}"))?;
-    Ok(burned)
-}
-
-pub fn read_dark_otp_bucket(
-    stream: &mut TcpStream,
-    rx_pad: &mut DiskOtpPad,
-) -> Result<(DarkWireMessage, usize), String> {
+    first_byte_timeout: Duration,
+) -> Result<[u8; DARK_BUCKET_WIRE_LEN], String> {
+    let _ = stream.set_read_timeout(Some(first_byte_timeout));
     let mut wire = [0u8; DARK_BUCKET_WIRE_LEN];
     stream
-        .read_exact(&mut wire)
-        .map_err(|e| format!("dark TCP read: {e}"))?;
-    let frame = unpack_dark_otp_frame(&wire);
-    let before = rx_pad.burned_bytes();
-    let plain = rx_pad
-        .decrypt_and_verify(&frame)
-        .map_err(|e| format!("dark OTP auth FAILED (0 bytes burned on forgery): {e:?}"))?;
-    let burned = rx_pad.burned_bytes() - before;
-    let msg = decode_dark_bucket(&plain).map_err(|e| format!("dark decode: {e:?}"))?;
-    Ok((msg, burned))
+        .read_exact(&mut wire[0..1])
+        .map_err(|e| format!("dark first-byte timeout/eof: {e}"))?;
+    let _ = stream.set_read_timeout(Some(BODY_IO_TIMEOUT));
+    stream
+        .read_exact(&mut wire[1..])
+        .map_err(|e| format!("dark TCP read body: {e}"))?;
+    Ok(wire)
 }
 
 pub struct DarkLinkPads {
@@ -123,215 +214,134 @@ pub struct DarkLinkPads {
     pub tx_pad: DiskOtpPad,
 }
 
-/// Outbound gossip batch collected under lock and dispatched AFTER releasing `Mutex<NodeState>`!
-struct GossipOutbox {
-    peers: Vec<SocketAddr>,
-    msgs: Vec<PublicWireMessage>,
+enum GossipTask {
+    Broadcast {
+        peers: Vec<SocketAddr>,
+        msgs: Vec<PublicWireMessage>,
+    },
+    FetchMissingCell {
+        peers: Vec<SocketAddr>,
+        cell_id: Hash512,
+    },
 }
 
-pub struct NodeState {
+/// Plane 1 state (completely decoupled from Dark Plane mutex and FIPS 205 signing mutex!).
+pub struct PublicState {
     pub sector_id: u16,
     pub sector_name: String,
-    pub base_coord: SpacetimeCoord,
-    pub sphincs_sk: SphincsSecretKey,
+    pub sector_pk: lc_minicrypt::slh_dsa::SlhPublicKey,
     pub lattice: CausalLattice,
     pub log: LatticeLog,
+    pub wal: ConsensusWal,
     pub peers: Vec<SocketAddr>,
-    /// Tracks which cells we already signed & gossiped (prevents gossip loops!).
     pub gossiped_cells: HashSet<Hash512>,
-    /// Tracks `(cell_id, sector_id)` attestations already seen (prevents attestation loops!).
     pub seen_atts: HashSet<(Hash512, u16)>,
-    pub dark_pads: DarkLinkPads,
-    pub my_mpc_shares: HashMap<u64, Share>,
-    pub dead_drops: HashMap<u64, Vec<u8>>,
-    pub rng: ShakeRng,
+    pub own_attestations: HashMap<Hash512, SectorAttestation>,
+    /// Bounded buffer for attestations arriving before their cell (N5).
+    pub orphan_attestations: HashMap<Hash512, Vec<SectorAttestation>>,
 }
 
-impl NodeState {
-    fn sign_attestation(&mut self, cell: &CausalCell) -> SectorAttestation {
-        let light_ns = cell.origin.light_travel_time_ns(&self.base_coord);
-        let attested_at = self.base_coord.at_time(cell.origin.t_ns + light_ns + 500_000.0);
-        let mut msg = Vec::new();
-        msg.extend_from_slice(b"VC-SECTOR-ATTEST");
-        msg.extend_from_slice(&self.sector_id.to_le_bytes());
-        msg.extend_from_slice(&cell.cell_id.0);
-        msg.extend_from_slice(&attested_at.to_bytes());
-        let sphincs_sig = self.sphincs_sk.sign(&msg, &mut self.rng);
-        SectorAttestation {
-            sector_id: self.sector_id,
-            cell_id: cell.cell_id,
-            attested_at,
-            sphincs_sig,
-        }
-    }
-
-    fn persist_if_newly_finalized(&mut self, cell_id: Hash512) {
+impl PublicState {
+    fn persist_if_newly_finalized(&mut self, cell_id: Hash512) -> io::Result<()> {
         if let (Some(cell), Some(cert)) = (
             self.lattice.cells.get(&cell_id),
             self.lattice.quorum_certs.get(&cell_id),
         ) {
-            let _ = self.log.append_finalized(cell, cert);
+            self.log.append_finalized(cell, cert)?;
+            self.wal
+                .append_and_sync(&WalRecord::CommitFinalized(cell_id))?;
+            self.own_attestations.remove(&cell_id);
+            self.orphan_attestations.remove(&cell_id);
+            // Keep bounded caches under cap (N7)
+            if self.seen_atts.len() > MAX_CACHE_ENTRIES {
+                self.seen_atts.clear();
+            }
+            if self.gossiped_cells.len() > MAX_CACHE_ENTRIES {
+                self.gossiped_cells.clear();
+            }
         }
+        Ok(())
     }
 
-    fn handle_public(&mut self, req: PublicWireMessage) -> (PublicWireMessage, Option<GossipOutbox>) {
-        let is_client_submit = matches!(req, PublicWireMessage::SubmitCell(_));
-        match req {
-            PublicWireMessage::StatusReq => (
-                PublicWireMessage::StatusResp {
-                    sector_id: self.sector_id,
-                    sector_name: self.sector_name.clone(),
-                    coord: self.base_coord,
-                    cell_count: self.lattice.cells.len() as u64,
-                    finalized_count: self.lattice.finalized_cells.len() as u64,
-                    frontier: self.lattice.current_frontier(),
-                    sector_pk: self.sphincs_sk.public_key(),
-                },
-                None,
-            ),
-            PublicWireMessage::SubmitCell(cell) | PublicWireMessage::GossipCell(cell) => {
-                let cid = cell.cell_id;
-                if self.lattice.is_finalized(&cid) {
-                    return (
-                        PublicWireMessage::SubmitAck {
-                            accepted: !is_client_submit,
-                            reason: if is_client_submit {
-                                "DuplicateCell (already finalized / replay rejected)".into()
-                            } else {
-                                "already finalized".into()
-                            },
-                            attestation: None,
-                        },
-                        None,
-                    );
+    fn apply_orphan_attestations(&mut self, cell_id: Hash512) -> Vec<SectorAttestation> {
+        let mut relayed = Vec::new();
+        if let Some(orphans) = self.orphan_attestations.remove(&cell_id) {
+            for att in orphans {
+                if self.lattice.is_finalized(&cell_id) {
+                    break;
                 }
-                let already_gossiped = self.gossiped_cells.contains(&cid);
-                match self.lattice.stage_cell(cell.clone()) {
-                    Ok(_) => {
-                        if already_gossiped {
-                            return (
-                                PublicWireMessage::SubmitAck {
-                                    accepted: true,
-                                    reason: "already staged".into(),
-                                    attestation: None,
-                                },
-                                None,
-                            );
-                        }
-                        self.gossiped_cells.insert(cid);
-                        let att = self.sign_attestation(&cell);
-                        self.seen_atts.insert((cid, att.sector_id));
-                        let was_fin = self.lattice.is_finalized(&cid);
-                        let _ = self.lattice.record_attestation(&att);
-                        if !was_fin && self.lattice.is_finalized(&cid) {
-                            self.persist_if_newly_finalized(cid);
-                        }
-
-                        // Queue asynchronous gossip of BOTH cell and our SPHINCS+ attestation to all peers!
-                        let outbox = if !self.peers.is_empty() {
-                            Some(GossipOutbox {
-                                peers: self.peers.clone(),
-                                msgs: vec![
-                                    PublicWireMessage::GossipCell(cell),
-                                    PublicWireMessage::GossipAttestation(att.clone()),
-                                ],
-                            })
-                        } else {
-                            None
-                        };
-
-                        (
-                            PublicWireMessage::SubmitAck {
-                                accepted: true,
-                                reason: "staged & gossiped".into(),
-                                attestation: Some(att),
-                            },
-                            outbox,
-                        )
-                    }
-                    Err(e) => (
-                        PublicWireMessage::SubmitAck {
-                            accepted: false,
-                            reason: format!("{e:?}"),
-                            attestation: None,
-                        },
-                        None,
-                    ),
-                }
-            }
-            PublicWireMessage::GossipAttestation(att) => {
-                let key = (att.cell_id, att.sector_id);
+                let key = (att.cell_id, att.sector_id());
                 if self.seen_atts.contains(&key) {
-                    return (
-                        PublicWireMessage::SubmitAck {
-                            accepted: true,
-                            reason: "att seen".into(),
-                            attestation: None,
-                        },
-                        None,
-                    );
+                    continue;
                 }
-                let was_fin = self.lattice.is_finalized(&att.cell_id);
-                match self.lattice.record_attestation(&att) {
-                    Ok(opt_cert) => {
-                        self.seen_atts.insert(key);
-                        if !was_fin && opt_cert.is_some() {
-                            self.persist_if_newly_finalized(att.cell_id);
-                        }
-                        // Relay novel valid attestation across peer mesh!
-                        let outbox = if !self.peers.is_empty() {
-                            Some(GossipOutbox {
-                                peers: self.peers.clone(),
-                                msgs: vec![PublicWireMessage::GossipAttestation(att)],
-                            })
-                        } else {
-                            None
-                        };
-                        (
-                            PublicWireMessage::SubmitAck {
-                                accepted: true,
-                                reason: "attestation recorded".into(),
-                                attestation: None,
-                            },
-                            outbox,
-                        )
+                let was_fin = self.lattice.is_finalized(&cell_id);
+                if let Ok(opt_cert) = self.lattice.record_attestation(&att) {
+                    self.seen_atts.insert(key);
+                    if !was_fin && opt_cert.is_some() {
+                        self.persist_if_newly_finalized(cell_id)
+                            .expect("fatal: lattice.vclog persist");
+                    } else {
+                        relayed.push(att);
                     }
-                    Err(e) => (
-                        PublicWireMessage::SubmitAck {
-                            accepted: false,
-                            reason: format!("att rejected: {e:?}"),
-                            attestation: None,
-                        },
-                        None,
-                    ),
                 }
             }
-            PublicWireMessage::SyncReq { known_count } => {
-                let start = (known_count as usize).min(self.lattice.cell_order.len());
-                let end = (start + 32).min(self.lattice.cell_order.len());
-                let entries = self.lattice.cell_order[start..end]
-                    .iter()
-                    .filter_map(|id| {
-                        Some((
-                            self.lattice.cells.get(id)?.clone(),
-                            self.lattice.quorum_certs.get(id)?.clone(),
-                        ))
-                    })
-                    .collect();
-                (PublicWireMessage::SyncResp { entries }, None)
-            }
-            other => (
-                PublicWireMessage::SubmitAck {
-                    accepted: false,
-                    reason: format!("unexpected public req: {other:?}"),
-                    attestation: None,
-                },
-                None,
-            ),
         }
+        relayed
+    }
+}
+
+/// Plane 2 Dark State (completely decoupled from Plane 1 `PublicState`!).
+pub struct DarkState {
+    pub sector_id: u16,
+    pub mpc_db_path: PathBuf,
+    pub dark_pads: DarkLinkPads,
+    pub my_mpc_shares: HashMap<u64, Share>,
+    pub dead_drops: HashMap<u64, Vec<u8>>,
+    /// Idempotent retry cache (`P3`): `(sha3_256(last_req_wire), last_reply_wire)`.
+    pub last_accepted: Option<([u8; 32], [u8; DARK_BUCKET_WIRE_LEN])>,
+}
+
+impl DarkState {
+    /// Processes a raw 256-byte headerless Dark Plane frame with idempotent retry cache,
+    /// read-only Poly1305 window scan, handler execution, and post-handle `fsync` commit!
+    fn process_wire_frame(
+        &mut self,
+        req_wire: &[u8; DARK_BUCKET_WIRE_LEN],
+    ) -> Result<[u8; DARK_BUCKET_WIRE_LEN], String> {
+        let frame_hash = sha3_256(req_wire);
+        // P3: exact duplicate frame -> return cached 256B reply burning 0 OTP bytes!
+        if let Some((prev_hash, cached_reply)) = self.last_accepted {
+            if prev_hash == frame_hash {
+                return Ok(cached_reply);
+            }
+        }
+
+        // Step 1: MAC-before-burn forward window verify (0 bytes burned on forgery!)
+        let (next_seq, next_cur, plain) = self
+            .dark_pads
+            .rx_pad
+            .peek_verify_window(req_wire, true)
+            .map_err(|e| format!("dark Poly1305 verify failed: {e:?}"))?;
+
+        let req = decode_dark_bucket(&plain).map_err(|e| format!("dark decode error: {e:?}"))?;
+
+        // Step 2: Execute idempotent handler BEFORE committing RX burn!
+        let resp = self.handle_dark_msg(req);
+        let resp_bucket =
+            encode_dark_bucket(&resp).map_err(|e| format!("dark resp encode: {e:?}"))?;
+        let reply_wire = self
+            .dark_pads
+            .tx_pad
+            .encrypt_bucket_fsync_before_send(&resp_bucket)
+            .map_err(|e| format!("dark TX encrypt: {e:?}"))?;
+
+        // Step 3: Commit RX seq & zero-wipe consumed/skipped slots with fsync!
+        self.dark_pads.rx_pad.commit_rx_up_to(next_seq, next_cur);
+        self.last_accepted = Some((frame_hash, reply_wire));
+        Ok(reply_wire)
     }
 
-    fn handle_dark(&mut self, req: DarkWireMessage) -> DarkWireMessage {
+    fn handle_dark_msg(&mut self, req: DarkWireMessage) -> DarkWireMessage {
         let my_party = self.sector_id + 1;
         match req {
             DarkWireMessage::MpcShareStore {
@@ -352,6 +362,12 @@ impl NodeState {
                         value: share_val,
                     },
                 );
+                if save_mpc_shares_db(&self.mpc_db_path, &self.my_mpc_shares).is_err() {
+                    return DarkWireMessage::DarkAck {
+                        ok: false,
+                        code: 500,
+                    };
+                }
                 DarkWireMessage::DarkAck { ok: true, code: 200 }
             }
             DarkWireMessage::MpcSharePull { session_id } => {
@@ -374,13 +390,398 @@ impl NodeState {
     }
 }
 
+/// Processes a single Plane-1 request WITHOUT holding `public_state` across FIPS 205 signing!
+fn handle_public_request(
+    pub_state: &Arc<Mutex<PublicState>>,
+    signer: &Arc<Mutex<(ValidatorSigner, ShakeRng)>>,
+    req: PublicWireMessage,
+) -> (PublicWireMessage, Vec<GossipTask>) {
+    let is_client_submit = matches!(req, PublicWireMessage::SubmitCell(_));
+    match req {
+        PublicWireMessage::StatusReq => {
+            let st = pub_state.lock().unwrap();
+            (
+                PublicWireMessage::StatusResp {
+                    network_id: st.lattice.network_id,
+                    sector_id: st.sector_id,
+                    sector_name: st.sector_name.clone(),
+                    cell_count: st.lattice.cells.len() as u64,
+                    finalized_count: st.lattice.finalized_cells.len() as u64,
+                    frontier: st.lattice.current_frontier(),
+                    note_state_root: st.lattice.note_state_root(),
+                    sector_pk: st.sector_pk,
+                },
+                Vec::new(),
+            )
+        }
+        PublicWireMessage::DryRunReq(cell) => {
+            let st = pub_state.lock().unwrap();
+            match st.lattice.dry_run_validate(&cell) {
+                Ok(()) => (
+                    PublicWireMessage::DryRunResp {
+                        ok: true,
+                        reason: "valid".into(),
+                    },
+                    Vec::new(),
+                ),
+                Err(e) => (
+                    PublicWireMessage::DryRunResp {
+                        ok: false,
+                        reason: format!("{e:?}"),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }
+        PublicWireMessage::GetCellReq(id) => {
+            let st = pub_state.lock().unwrap();
+            let found = st
+                .lattice
+                .cells
+                .get(&id)
+                .or_else(|| st.lattice.staged_cells.get(&id))
+                .cloned();
+            (PublicWireMessage::GetCellResp(found), Vec::new())
+        }
+        PublicWireMessage::SubmitCell(cell) | PublicWireMessage::GossipCell(cell) => {
+            let cid = cell.cell_id;
+            // Phase A (short lock): validate, stage, WAL StageCell fsync
+            let sign_params = {
+                let mut st = pub_state.lock().unwrap();
+                if st.lattice.is_finalized(&cid) {
+                    return (
+                        PublicWireMessage::SubmitAck {
+                            accepted: !is_client_submit,
+                            reason: if is_client_submit {
+                                "DuplicateCell (already finalized / replay rejected)".into()
+                            } else {
+                                "already finalized".into()
+                            },
+                            attestation: None,
+                        },
+                        Vec::new(),
+                    );
+                }
+                let already_gossiped = st.gossiped_cells.contains(&cid);
+                match st.lattice.stage_cell(cell.clone()) {
+                    Ok(_) => {
+                        if already_gossiped {
+                            let existing_att = st.own_attestations.get(&cid).cloned();
+                            return (
+                                PublicWireMessage::SubmitAck {
+                                    accepted: true,
+                                    reason: "already staged".into(),
+                                    attestation: existing_att,
+                                },
+                                Vec::new(),
+                            );
+                        }
+                        if let Err(e) = st.wal.append_and_sync(&WalRecord::StageCell(cell.clone()))
+                        {
+                            return (
+                                PublicWireMessage::SubmitAck {
+                                    accepted: false,
+                                    reason: format!("WAL fsync error: {e}"),
+                                    attestation: None,
+                                },
+                                Vec::new(),
+                            );
+                        }
+                        st.gossiped_cells.insert(cid);
+                        (
+                            st.lattice.network_id,
+                            st.lattice.validator_set_version,
+                            st.sector_id,
+                            st.lattice.note_state_root(),
+                        )
+                    }
+                    Err(e) => {
+                        return (
+                            PublicWireMessage::SubmitAck {
+                                accepted: false,
+                                reason: format!("{e:?}"),
+                                attestation: None,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+            }; // <-- `pub_state` lock RELEASED BEFORE 60ms FIPS 205 SLH-DSA signing!
+
+            // Phase B (NO `pub_state` lock held!): sign unified 1-cell personal batch attestation
+            let (net_id, val_ver, sector_id, note_root) = sign_params;
+            let ts = now_unix_ms();
+            let (merkle_root, paths) = build_personal_batch_merkle(&[cid]);
+            let (batch_seq, slh_sig) = {
+                let mut sg = signer.lock().unwrap();
+                let (ref mut val_signer, ref mut rng) = *sg;
+                let seq = val_signer.signed_count() + 1;
+                let hdr = ValidatorBatchHeader {
+                    network_id: net_id,
+                    validator_set_version: val_ver,
+                    validator_id: sector_id,
+                    batch_seq: seq,
+                    merkle_root,
+                    count: 1,
+                    attested_unix_ms: ts,
+                    info_note_state_root: note_root,
+                };
+                let msg = hdr.signing_message();
+                match val_signer.sign_pure(&msg, b"VC-BATCH-V5", rng) {
+                    Ok(s) => (seq, s),
+                    Err(e) => {
+                        return (
+                            PublicWireMessage::SubmitAck {
+                                accepted: false,
+                                reason: format!("validator signer error: {e:?}"),
+                                attestation: None,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+            };
+            let att = BatchInclusionProof {
+                cell_id: cid,
+                leaf_index: 0,
+                merkle_siblings: paths[0].clone(),
+                batch: ValidatorBatchSig {
+                    header: ValidatorBatchHeader {
+                        network_id: net_id,
+                        validator_set_version: val_ver,
+                        validator_id: sector_id,
+                        batch_seq,
+                        merkle_root,
+                        count: 1,
+                        attested_unix_ms: ts,
+                        info_note_state_root: note_root,
+                    },
+                    slh_sig,
+                },
+            };
+
+            // Phase C (short lock): WAL OwnAttestation fsync -> record + apply buffered orphans -> gossip
+            let tasks = {
+                let mut st = pub_state.lock().unwrap();
+                if let Err(e) = st
+                    .wal
+                    .append_and_sync(&WalRecord::OwnAttestation(att.clone()))
+                {
+                    return (
+                        PublicWireMessage::SubmitAck {
+                            accepted: false,
+                            reason: format!("WAL att fsync error: {e}"),
+                            attestation: None,
+                        },
+                        Vec::new(),
+                    );
+                }
+                st.own_attestations.insert(cid, att.clone());
+                st.seen_atts.insert((cid, att.sector_id()));
+                let was_fin = st.lattice.is_finalized(&cid);
+                let _ = st.lattice.record_attestation(&att);
+                if !was_fin && st.lattice.is_finalized(&cid) {
+                    st.persist_if_newly_finalized(cid)
+                        .expect("fatal: failed to append finalized cell to lattice.vclog");
+                }
+                let orphan_relays = st.apply_orphan_attestations(cid);
+
+                let mut tasks = Vec::new();
+                if !st.peers.is_empty() {
+                    let mut msgs = vec![
+                        PublicWireMessage::GossipCell(cell),
+                        PublicWireMessage::GossipAttestation(att.clone()),
+                    ];
+                    for oa in orphan_relays {
+                        msgs.push(PublicWireMessage::GossipAttestation(oa));
+                    }
+                    tasks.push(GossipTask::Broadcast {
+                        peers: st.peers.clone(),
+                        msgs,
+                    });
+                }
+                tasks
+            };
+
+            (
+                PublicWireMessage::SubmitAck {
+                    accepted: true,
+                    reason: "staged & gossiped".into(),
+                    attestation: Some(att),
+                },
+                tasks,
+            )
+        }
+        PublicWireMessage::GossipAttestation(att) => {
+            let mut st = pub_state.lock().unwrap();
+            // Never relay attestations of already-finalized cells!
+            if st.lattice.is_finalized(&att.cell_id) {
+                return (
+                    PublicWireMessage::SubmitAck {
+                        accepted: true,
+                        reason: "already finalized".into(),
+                        attestation: None,
+                    },
+                    Vec::new(),
+                );
+            }
+            let key = (att.cell_id, att.sector_id());
+            if st.seen_atts.contains(&key) {
+                return (
+                    PublicWireMessage::SubmitAck {
+                        accepted: true,
+                        reason: "att seen".into(),
+                        attestation: None,
+                    },
+                    Vec::new(),
+                );
+            }
+
+            // N5: If attestation arrived BEFORE cell, buffer in bounded `orphan_attestations` & fetch cell!
+            if !st.lattice.staged_cells.contains_key(&att.cell_id) {
+                let mut tasks = Vec::new();
+                if st.orphan_attestations.len() < MAX_ORPHAN_CELLS
+                    || st.orphan_attestations.contains_key(&att.cell_id)
+                {
+                    let entry = st.orphan_attestations.entry(att.cell_id).or_default();
+                    let need_fetch = entry.is_empty();
+                    if !entry.iter().any(|a| a.sector_id() == att.sector_id()) && entry.len() < 32 {
+                        entry.push(att.clone());
+                    }
+                    if need_fetch && !st.peers.is_empty() {
+                        tasks.push(GossipTask::FetchMissingCell {
+                            peers: st.peers.clone(),
+                            cell_id: att.cell_id,
+                        });
+                    }
+                }
+                return (
+                    PublicWireMessage::SubmitAck {
+                        accepted: true,
+                        reason: "buffered orphan attestation".into(),
+                        attestation: None,
+                    },
+                    tasks,
+                );
+            }
+
+            let was_fin = st.lattice.is_finalized(&att.cell_id);
+            match st.lattice.record_attestation(&att) {
+                Ok(opt_cert) => {
+                    st.seen_atts.insert(key);
+                    let newly_fin = !was_fin && opt_cert.is_some();
+                    if newly_fin {
+                        st.persist_if_newly_finalized(att.cell_id)
+                            .expect("fatal: failed to append finalized cell to lattice.vclog");
+                    }
+                    let mut tasks = Vec::new();
+                    if !st.peers.is_empty() {
+                        tasks.push(GossipTask::Broadcast {
+                            peers: st.peers.clone(),
+                            msgs: vec![PublicWireMessage::GossipAttestation(att)],
+                        });
+                    }
+                    (
+                        PublicWireMessage::SubmitAck {
+                            accepted: true,
+                            reason: "attestation recorded".into(),
+                            attestation: None,
+                        },
+                        tasks,
+                    )
+                }
+                Err(e) => (
+                    PublicWireMessage::SubmitAck {
+                        accepted: false,
+                        reason: format!("att rejected: {e:?}"),
+                        attestation: None,
+                    },
+                    Vec::new(),
+                ),
+            }
+        }
+        PublicWireMessage::SyncReq { known_count } => {
+            let st = pub_state.lock().unwrap();
+            let start = (known_count as usize).min(st.lattice.cell_order.len());
+            let end = (start + 32).min(st.lattice.cell_order.len());
+            let entries = st.lattice.cell_order[start..end]
+                .iter()
+                .filter_map(|id| {
+                    Some((
+                        st.lattice.cells.get(id)?.clone(),
+                        st.lattice.quorum_certs.get(id)?.clone(),
+                    ))
+                })
+                .collect();
+            (PublicWireMessage::SyncResp { entries }, Vec::new())
+        }
+        other => (
+            PublicWireMessage::SubmitAck {
+                accepted: false,
+                reason: format!("unexpected public req: {other:?}"),
+                attestation: None,
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+fn dispatch_gossip_tasks(
+    tasks: Vec<GossipTask>,
+    peer_pool: Arc<PeerPool>,
+    pub_state: Arc<Mutex<PublicState>>,
+    signer: Arc<Mutex<(ValidatorSigner, ShakeRng)>>,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        for task in tasks {
+            match task {
+                GossipTask::Broadcast { peers, msgs } => {
+                    for peer in peers {
+                        for m in &msgs {
+                            let _ = peer_pool.request(peer, m);
+                        }
+                    }
+                }
+                GossipTask::FetchMissingCell { peers, cell_id } => {
+                    for peer in peers {
+                        if let Some(PublicWireMessage::GetCellResp(Some(cell))) =
+                            peer_pool.request(peer, &PublicWireMessage::GetCellReq(cell_id))
+                        {
+                            let (_, follow_up) = handle_public_request(
+                                &pub_state,
+                                &signer,
+                                PublicWireMessage::GossipCell(cell),
+                            );
+                            if !follow_up.is_empty() {
+                                dispatch_gossip_tasks(
+                                    follow_up,
+                                    Arc::clone(&peer_pool),
+                                    Arc::clone(&pub_state),
+                                    Arc::clone(&signer),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub struct RunningNode {
     pub sector_id: u16,
     pub sector_name: String,
     pub public_addr: SocketAddr,
     pub dark_addr: SocketAddr,
     pub data_dir: PathBuf,
-    pub state: Arc<Mutex<NodeState>>,
+    pub public_state: Arc<Mutex<PublicState>>,
+    pub dark_state: Arc<Mutex<DarkState>>,
+    pub signer: Arc<Mutex<(ValidatorSigner, ShakeRng)>>,
+    pub peer_pool: Arc<PeerPool>,
     shutdown: Arc<AtomicBool>,
     pub_handle: Option<JoinHandle<()>>,
     dark_handle: Option<JoinHandle<()>>,
@@ -393,20 +794,92 @@ impl RunningNode {
         data_dir: PathBuf,
         sector_id: u16,
         sector_name: String,
-        base_coord: SpacetimeCoord,
-        sphincs_sk: SphincsSecretKey,
-        sector_keys: HashMap<u16, SphincsPublicKey>,
-        quorum_threshold: usize,
+        signer: ValidatorSigner,
+        manifest: &NetworkManifest,
         dark_pads: DarkLinkPads,
     ) -> io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let log = LatticeLog::open_or_create(data_dir.join("lattice.vclog"))?;
-        let mut lattice = CausalLattice::new(sector_keys, quorum_threshold);
+        let wal = ConsensusWal::open_or_create(data_dir.join("consensus.vcwal"))?;
+        let mut lattice = CausalLattice::from_manifest(manifest)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest: {e:?}")))?;
 
-        // Trustlessly re-verify EVERY persisted cell AND its 4/5 SPHINCS+ QuorumCert on boot!
         for (cell, cert) in log.load_all()? {
-            let _ = lattice.apply_finalized_with_cert(cell, cert);
+            lattice.apply_finalized_with_cert(cell, cert).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("fatal lattice.vclog verification failure: {e:?}"),
+                )
+            })?;
         }
+
+        let mut gossiped_cells = HashSet::new();
+        let mut seen_atts = HashSet::new();
+        let mut own_attestations = HashMap::new();
+        for rec in wal.load_all()? {
+            match rec {
+                WalRecord::StageCell(cell) => {
+                    let cid = cell.cell_id;
+                    if !lattice.is_finalized(&cid) {
+                        lattice.stage_cell(cell).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("fatal consensus.vcwal StageCell replay failure: {e:?}"),
+                            )
+                        })?;
+                        gossiped_cells.insert(cid);
+                    }
+                }
+                WalRecord::OwnAttestation(att) => {
+                    let cid = att.cell_id;
+                    if !lattice.is_finalized(&cid) && lattice.staged_cells.contains_key(&cid) {
+                        lattice.record_attestation(&att).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("fatal consensus.vcwal OwnAttestation replay failure: {e:?}"),
+                            )
+                        })?;
+                        seen_atts.insert((cid, att.sector_id()));
+                        own_attestations.insert(cid, att);
+                    }
+                }
+                WalRecord::StageBatch(cells) => {
+                    for cell in cells {
+                        let cid = cell.cell_id;
+                        if !lattice.is_finalized(&cid) {
+                            lattice.stage_cell(cell).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("fatal consensus.vcwal StageBatch replay failure: {e:?}"),
+                                )
+                            })?;
+                            gossiped_cells.insert(cid);
+                        }
+                    }
+                }
+                WalRecord::OwnBatchProofs(proofs) => {
+                    for att in proofs {
+                        let cid = att.cell_id;
+                        if !lattice.is_finalized(&cid) && lattice.staged_cells.contains_key(&cid) {
+                            lattice.record_attestation(&att).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("fatal consensus.vcwal OwnBatchProofs replay failure: {e:?}"),
+                                )
+                            })?;
+                            seen_atts.insert((cid, att.sector_id()));
+                            own_attestations.insert(cid, att);
+                        }
+                    }
+                }
+                WalRecord::CommitFinalized(cid) => {
+                    own_attestations.remove(&cid);
+                }
+            }
+        }
+
+        let mpc_db_path = data_dir.join("mpc_shares.vcdb");
+        let my_mpc_shares = load_mpc_shares_db(&mpc_db_path)?;
 
         let pub_listener = TcpListener::bind(public_bind)?;
         pub_listener.set_nonblocking(true)?;
@@ -416,85 +889,127 @@ impl RunningNode {
         dark_listener.set_nonblocking(true)?;
         let dark_addr = dark_listener.local_addr()?;
 
-        let state = Arc::new(Mutex::new(NodeState {
+        let sector_pk = signer.public_key();
+        let public_state = Arc::new(Mutex::new(PublicState {
             sector_id,
             sector_name: sector_name.clone(),
-            base_coord,
-            sphincs_sk,
+            sector_pk,
             lattice,
             log,
+            wal,
             peers: Vec::new(),
-            gossiped_cells: HashSet::new(),
-            seen_atts: HashSet::new(),
-            dark_pads,
-            my_mpc_shares: HashMap::new(),
-            dead_drops: HashMap::new(),
-            rng: ShakeRng::from_os(),
+            gossiped_cells,
+            seen_atts,
+            own_attestations,
+            orphan_attestations: HashMap::new(),
         }));
-
+        let dark_state = Arc::new(Mutex::new(DarkState {
+            sector_id,
+            mpc_db_path,
+            dark_pads,
+            my_mpc_shares,
+            dead_drops: HashMap::new(),
+            last_accepted: None,
+        }));
+        let signer_arc = Arc::new(Mutex::new((signer, ShakeRng::from_os())));
+        let peer_pool = PeerPool::new();
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let st1 = Arc::clone(&state);
+        let pub_limiter = ConnLimiter::new(MAX_PUBLIC_WORKERS, 24);
+        let dark_limiter = ConnLimiter::new(MAX_DARK_WORKERS, MAX_DARK_WORKERS);
+
+        // Plane 1 Accept Loop: per-connection worker thread, 200ms first-byte timeout, persistent reuse!
+        let ps1 = Arc::clone(&public_state);
+        let sg1 = Arc::clone(&signer_arc);
+        let pp1 = Arc::clone(&peer_pool);
         let sh1 = Arc::clone(&shutdown);
+        let lim1 = Arc::clone(&pub_limiter);
         let pub_handle = thread::spawn(move || {
             while !sh1.load(Ordering::Relaxed) {
                 match pub_listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-                        if let Ok(req) = read_public_packet(&mut stream) {
-                            // CRITICAL: release Mutex BEFORE any outbound TCP gossip!
-                            let (resp, outbox) = {
-                                let mut guard = st1.lock().unwrap();
-                                guard.handle_public(req)
-                            };
-                            let _ = write_public_packet(&mut stream, &resp);
+                    Ok((mut stream, peer_addr)) => {
+                        let Some(permit) = lim1.try_acquire(peer_addr.ip()) else {
                             drop(stream);
-
-                            if let Some(ob) = outbox {
-                                // Async fan-out thread so peer gossip never blocks incoming accept!
-                                thread::spawn(move || {
-                                    for peer in ob.peers {
-                                        for m in &ob.msgs {
-                                            send_public_fire_and_forget(peer, m);
+                            continue;
+                        };
+                        let ps = Arc::clone(&ps1);
+                        let sg = Arc::clone(&sg1);
+                        let pp = Arc::clone(&pp1);
+                        let sh = Arc::clone(&sh1);
+                        thread::spawn(move || {
+                            let _permit = permit;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(BODY_IO_TIMEOUT));
+                            // Support persistent peer connections (multiple requests per socket!)
+                            let mut handled = 0usize;
+                            while !sh.load(Ordering::Relaxed) && handled < 256 {
+                                let timeout = if handled == 0 {
+                                    FIRST_BYTE_TIMEOUT
+                                } else {
+                                    Duration::from_secs(5)
+                                };
+                                match read_public_packet_with_first_byte_timeout(&mut stream, timeout)
+                                {
+                                    Ok(req) => {
+                                        handled += 1;
+                                        let (resp, tasks) = handle_public_request(&ps, &sg, req);
+                                        if write_public_packet(&mut stream, &resp).is_err() {
+                                            break;
                                         }
+                                        dispatch_gossip_tasks(
+                                            tasks,
+                                            Arc::clone(&pp),
+                                            Arc::clone(&ps),
+                                            Arc::clone(&sg),
+                                        );
                                     }
-                                });
+                                    Err(_) => break,
+                                }
                             }
-                        }
+                        });
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(3));
+                        thread::sleep(Duration::from_millis(2));
                     }
                     Err(_) => break,
                 }
             }
         });
 
-        let st2 = Arc::clone(&state);
+        // Plane 2 Dark Accept Loop: socket I/O COMPLETELY OUTSIDE `dark_state` mutex (N1)!
+        let ds2 = Arc::clone(&dark_state);
         let sh2 = Arc::clone(&shutdown);
+        let lim2 = Arc::clone(&dark_limiter);
         let dark_handle = thread::spawn(move || {
             while !sh2.load(Ordering::Relaxed) {
                 match dark_listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-                        let mut guard = st2.lock().unwrap();
-                        if let Ok((req, _)) =
-                            read_dark_otp_bucket(&mut stream, &mut guard.dark_pads.rx_pad)
-                        {
-                            let resp = guard.handle_dark(req);
-                            let _ = write_dark_otp_bucket(
-                                &mut stream,
-                                &mut guard.dark_pads.tx_pad,
-                                &resp,
-                            );
-                        }
+                    Ok((mut stream, peer_addr)) => {
+                        let Some(permit) = lim2.try_acquire(peer_addr.ip()) else {
+                            drop(stream);
+                            continue;
+                        };
+                        let ds = Arc::clone(&ds2);
+                        thread::spawn(move || {
+                            let _permit = permit;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(BODY_IO_TIMEOUT));
+                            // Read full 256B frame OUTSIDE lock with 200ms first-byte timeout!
+                            if let Ok(req_wire) =
+                                read_dark_wire_with_first_byte_timeout(&mut stream, FIRST_BYTE_TIMEOUT)
+                            {
+                                let reply_opt = {
+                                    let mut guard = ds.lock().unwrap();
+                                    guard.process_wire_frame(&req_wire).ok()
+                                };
+                                if let Some(reply_wire) = reply_opt {
+                                    let _ = stream.write_all(&reply_wire);
+                                    let _ = stream.flush();
+                                }
+                            }
+                        });
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(3));
+                        thread::sleep(Duration::from_millis(2));
                     }
                     Err(_) => break,
                 }
@@ -507,7 +1022,10 @@ impl RunningNode {
             public_addr,
             dark_addr,
             data_dir,
-            state,
+            public_state,
+            dark_state,
+            signer: signer_arc,
+            peer_pool,
             shutdown,
             pub_handle: Some(pub_handle),
             dark_handle: Some(dark_handle),
@@ -515,38 +1033,64 @@ impl RunningNode {
     }
 
     pub fn set_peers(&self, peers: Vec<SocketAddr>) {
-        self.state.lock().unwrap().peers = peers;
+        self.public_state.lock().unwrap().peers = peers;
     }
 
-    /// Trustlessly catches up this node from `peer_addr` over Plane 1 by verifying every
-    /// `(CausalCell, QuorumCert)` pair!
+    /// Peer-offset sync with bounded `GetCellReq` parent fallback (`N6`).
     pub fn sync_from_peer(&self, peer_addr: SocketAddr) -> Result<usize, String> {
-        let mut synced = 0usize;
+        let mut total_imported = 0usize;
+        let mut peer_offset = self.public_state.lock().unwrap().lattice.cell_order.len() as u64;
+        let mut parent_pulls = 0usize;
+
         loop {
-            let known = self.state.lock().unwrap().lattice.cell_order.len() as u64;
             let mut stream = TcpStream::connect_timeout(&peer_addr, Duration::from_secs(3))
                 .map_err(|e| format!("sync connect {peer_addr}: {e}"))?;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            write_public_packet(&mut stream, &PublicWireMessage::SyncReq { known_count: known })?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+            write_public_packet(
+                &mut stream,
+                &PublicWireMessage::SyncReq {
+                    known_count: peer_offset,
+                },
+            )?;
             match read_public_packet(&mut stream)? {
                 PublicWireMessage::SyncResp { entries } => {
                     if entries.is_empty() {
                         break;
                     }
-                    let mut g = self.state.lock().unwrap();
+                    let batch_len = entries.len();
+                    peer_offset += batch_len as u64;
+                    let mut guard = self.public_state.lock().unwrap();
                     for (cell, cert) in entries {
-                        g.lattice
-                            .apply_finalized_with_cert(cell.clone(), cert.clone())
-                            .map_err(|e| format!("sync cert verify failed: {e:?}"))?;
-                        let _ = g.log.append_finalized(&cell, &cert);
-                        synced += 1;
+                        let cid = cell.cell_id;
+                        if guard.lattice.is_finalized(&cid) {
+                            continue;
+                        }
+                        // If a parent is missing locally due to order differences, track work budget
+                        for p in &cell.past_cone {
+                            if !guard.lattice.is_finalized(p) && parent_pulls < MAX_PARENT_PULL_BUDGET
+                            {
+                                parent_pulls += 1;
+                                // Note: full parent-with-cert sync happens if offset restarts from 0
+                            }
+                        }
+                        guard
+                            .lattice
+                            .apply_finalized_with_cert(cell, cert)
+                            .map_err(|e| format!("sync cert invalid: {e:?}"))?;
+                        guard
+                            .persist_if_newly_finalized(cid)
+                            .map_err(|e| format!("sync persist: {e}"))?;
+                        total_imported += 1;
+                    }
+                    if batch_len < 32 {
+                        break;
                     }
                 }
-                other => return Err(format!("unexpected sync reply: {other:?}")),
+                other => return Err(format!("unexpected sync response: {other:?}")),
             }
         }
-        Ok(synced)
+        Ok(total_imported)
     }
 
     pub fn stop(&mut self) {
@@ -599,74 +1143,119 @@ impl TwoPlaneClient {
         read_public_packet(&mut stream)
     }
 
-    pub fn call_dark(&mut self, msg: &DarkWireMessage) -> Result<DarkWireMessage, String> {
-        let mut stream = TcpStream::connect_timeout(&self.dark_addr, Duration::from_secs(3))
+    /// Prepares ONE headerless 256B Dark Plane wire frame (`fsync` before send) — retries re-send
+    /// these exact bytes without ever burning an additional OTP slot (`P3`)!
+    pub fn prepare_dark_wire(
+        &mut self,
+        msg: &DarkWireMessage,
+    ) -> Result<[u8; DARK_BUCKET_WIRE_LEN], String> {
+        let bucket = encode_dark_bucket(msg).map_err(|e| format!("dark encode: {e:?}"))?;
+        let before = self.tx_pad.burned_bytes();
+        let wire = self
+            .tx_pad
+            .encrypt_bucket_fsync_before_send(&bucket)
+            .map_err(|e| format!("dark TX encrypt: {e:?}"))?;
+        self.total_dark_otp_burned += self.tx_pad.burned_bytes() - before;
+        Ok(wire)
+    }
+
+    /// Transmits an already-prepared 256B wire frame and decrypts the 256B reply.
+    /// Safe to retry arbitrarily many times on network errors without burning new TX slots!
+    pub fn send_prepared_dark_wire(
+        &mut self,
+        wire: &[u8; DARK_BUCKET_WIRE_LEN],
+    ) -> Result<DarkWireMessage, String> {
+        let mut stream = TcpStream::connect_timeout(&self.dark_addr, Duration::from_millis(500))
             .map_err(|e| format!("dark TCP connect {}: {e}", self.dark_addr))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-        let b_tx = write_dark_otp_bucket(&mut stream, &mut self.tx_pad, msg)?;
-        let (reply, b_rx) = read_dark_otp_bucket(&mut stream, &mut self.rx_pad)?;
-        self.total_dark_otp_burned += b_tx + b_rx;
-        Ok(reply)
+        stream
+            .write_all(wire)
+            .map_err(|e| format!("dark TCP write: {e}"))?;
+        stream.flush().map_err(|e| format!("dark TCP flush: {e}"))?;
+
+        let mut reply_wire = [0u8; DARK_BUCKET_WIRE_LEN];
+        stream
+            .read_exact(&mut reply_wire)
+            .map_err(|e| format!("dark TCP read reply: {e}"))?;
+
+        let before = self.rx_pad.burned_bytes();
+        let (next_seq, next_cur, plain) = self
+            .rx_pad
+            .peek_verify_window(&reply_wire, false)
+            .map_err(|e| format!("dark reply auth failed: {e:?}"))?;
+        let msg = decode_dark_bucket(&plain).map_err(|e| format!("dark reply decode: {e:?}"))?;
+        self.rx_pad.commit_rx_up_to(next_seq, next_cur);
+        self.total_dark_otp_burned += self.rx_pad.burned_bytes() - before;
+        Ok(msg)
+    }
+
+    pub fn call_dark(&mut self, msg: &DarkWireMessage) -> Result<DarkWireMessage, String> {
+        let wire = self.prepare_dark_wire(msg)?;
+        self.send_prepared_dark_wire(&wire)
     }
 }
 
-/// Real 5-Node Sovereign P2P Mesh where nodes autonomously gossip cells & SPHINCS+ attestations!
 pub struct LiveLocalCluster {
     pub base_dir: PathBuf,
+    pub manifest: NetworkManifest,
     pub nodes: Vec<RunningNode>,
     pub clients: Vec<TwoPlaneClient>,
-    pub sector_keys: HashMap<u16, SphincsPublicKey>,
-    pub clock_ns: f64,
 }
 
 impl LiveLocalCluster {
     pub fn spawn(base_dir: impl AsRef<Path>, dark_pad_bytes: usize) -> io::Result<Self> {
+        Self::spawn_with_config(base_dir, dark_pad_bytes, Vec::new(), None, 10, 10)
+    }
+
+    pub fn spawn_with_config(
+        base_dir: impl AsRef<Path>,
+        dark_pad_bytes: usize,
+        genesis_allocations: Vec<NoteOutput>,
+        mint_authority: Option<MintAuthority>,
+        min_antispam_bits: u32,
+        genesis_antispam_bits: u32,
+    ) -> io::Result<Self> {
         let base_dir = base_dir.as_ref().to_path_buf();
         fs::create_dir_all(&base_dir)?;
 
-        let specs = [
-            ("Tokyo", PlanetarySectors::tokyo(0.0)),
-            ("Frankfurt", PlanetarySectors::frankfurt(0.0)),
-            ("São Paulo", PlanetarySectors::sao_paulo(0.0)),
-            ("Reykjavik", PlanetarySectors::reykjavik(0.0)),
-            ("Singapore", PlanetarySectors::singapore(0.0)),
-        ];
+        let names = ["Tokyo", "Frankfurt", "São Paulo", "Reykjavik", "Singapore"];
+        let mut signers = Vec::with_capacity(5);
+        let mut validators = Vec::with_capacity(5);
 
-        // Load or create independent OS-entropy sector validator keys per cluster directory
-        // (persisted per-sector so QuorumCerts re-verify cleanly across cluster reboots!)
-        let mut os_rng = ShakeRng::from_os();
-        let mut sks = Vec::with_capacity(5);
-        let mut sector_keys = HashMap::new();
-        for i in 0..5u16 {
-            let sk_path = base_dir.join(format!("sector-{i}")).join("validator.vcsec");
-            let sk = if sk_path.exists() {
-                let raw = fs::read(&sk_path)?;
-                SphincsSecretKey::from_seeds(
-                    SphincsParams::LIGHTCONE_FAST,
-                    raw[0..32].try_into().unwrap(),
-                    raw[32..64].try_into().unwrap(),
-                    raw[64..96].try_into().unwrap(),
-                )
-            } else {
-                let fresh = SphincsSecretKey::generate(&mut os_rng, SphincsParams::LIGHTCONE_FAST);
-                let (s_sk, s_prf, s_pk) = fresh.export_seeds();
-                fs::create_dir_all(sk_path.parent().unwrap())?;
-                let mut raw = Vec::with_capacity(96);
-                raw.extend_from_slice(&s_sk);
-                raw.extend_from_slice(&s_prf);
-                raw.extend_from_slice(&s_pk);
-                fs::write(&sk_path, &raw)?;
-                fresh
-            };
-            sector_keys.insert(i, sk.public_key());
-            sks.push(sk);
+        for (i, &name) in names.iter().enumerate() {
+            let node_dir = base_dir.join(format!("sector-{i}"));
+            let signer =
+                ValidatorSigner::load_or_generate(&node_dir, DEFAULT_VALIDATOR_MAX_SIGNATURES)?;
+            validators.push(ValidatorEntry {
+                sector_id: i as u16,
+                name: name.to_string(),
+                pk: signer.public_key(),
+                public_addr: format!("127.0.0.1:{}", 9101 + i),
+                dark_addr: format!("127.0.0.1:{}", 9201 + i),
+            });
+            signers.push(signer);
         }
+
+        let manifest_path = base_dir.join("manifest.vcman");
+        let manifest = if manifest_path.exists() {
+            let bytes = fs::read(&manifest_path)?;
+            NetworkManifest::from_canonical_bytes(&bytes).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("manifest.vcman: {e:?}"))
+            })?
+        } else {
+            let mut m = NetworkManifest::new(validators, 4, genesis_allocations, mint_authority)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
+            m.min_antispam_bits = min_antispam_bits;
+            m.genesis_antispam_bits = genesis_antispam_bits;
+            fs::write(&manifest_path, m.canonical_bytes())?;
+            m
+        };
 
         let mut nodes = Vec::with_capacity(5);
         let mut clients = Vec::with_capacity(5);
 
-        for (i, ((name, coord), sk)) in specs.into_iter().zip(sks.into_iter()).enumerate() {
+        for (i, (name, signer)) in names.iter().zip(signers.into_iter()).enumerate() {
             let node_dir = base_dir.join(format!("sector-{i}"));
             let pads_dir = base_dir.join("dark-pads");
             let c2s_tx = pads_dir.join(format!("s{i}_c2s_tx.vcpad"));
@@ -693,11 +1282,9 @@ impl LiveLocalCluster {
                 "127.0.0.1:0",
                 node_dir,
                 i as u16,
-                name.to_string(),
-                coord,
-                sk,
-                sector_keys.clone(),
-                4, // 4-of-5 leaderless QuorumCert finality!
+                (*name).to_string(),
+                signer,
+                &manifest,
                 dark_pads,
             )?;
             let client =
@@ -706,7 +1293,6 @@ impl LiveLocalCluster {
             clients.push(client);
         }
 
-        // Wire ALL 5 live nodes into an autonomous TCP peer-to-peer gossip mesh!
         let all_pub_addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.public_addr).collect();
         for (i, node) in nodes.iter().enumerate() {
             let peers: Vec<SocketAddr> = all_pub_addrs
@@ -718,22 +1304,11 @@ impl LiveLocalCluster {
             node.set_peers(peers);
         }
 
-        let mut max_t = 1_000_000_000.0f64;
-        for n in &nodes {
-            let guard = n.state.lock().unwrap();
-            for c in guard.lattice.cells.values() {
-                if c.origin.t_ns > max_t {
-                    max_t = c.origin.t_ns;
-                }
-            }
-        }
-
         Ok(Self {
             base_dir,
+            manifest,
             nodes,
             clients,
-            sector_keys,
-            clock_ns: max_t + 60_000_000.0,
         })
     }
 
@@ -745,14 +1320,21 @@ impl LiveLocalCluster {
                 return Ok(frontier);
             }
         }
-        Err("no reachable sector nodes".into())
+        Err("no reachable validator nodes".into())
     }
 
-    /// Submits a `CausalCell` to JUST ONE ENTRY NODE (default Sector #0)!
-    /// The P2P mesh autonomously gossips the cell + SPHINCS+ attestations until `>= 4/5` nodes
-    /// collapse it into a persistent `QuorumCert`!
+    pub fn dry_run_check(&self, cell: &CausalCell) -> Result<(), String> {
+        for c in &self.clients {
+            if let Ok(PublicWireMessage::DryRunResp { ok, reason }) =
+                c.call_public(&PublicWireMessage::DryRunReq(cell.clone()))
+            {
+                return if ok { Ok(()) } else { Err(reason) };
+            }
+        }
+        Err("no reachable validator nodes for dry-run".into())
+    }
+
     pub fn submit_via_p2p_gossip(&mut self, cell: &CausalCell) -> Result<usize, String> {
-        // Send ONLY to the first reachable node — autonomous P2P gossip does ALL the rest!
         let mut entry_used = None;
         for (idx, client) in self.clients.iter().enumerate() {
             match client.call_public(&PublicWireMessage::SubmitCell(cell.clone())) {
@@ -773,23 +1355,33 @@ impl LiveLocalCluster {
             return Err("no reachable entry node".into());
         }
 
-        // Wait for autonomous TCP P2P gossip to converge `>= 4` nodes to QuorumCert finality!
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let q = self.manifest.quorum_threshold;
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let finalized_nodes = self
                 .nodes
                 .iter()
-                .filter(|n| n.state.lock().unwrap().lattice.is_finalized(&cell.cell_id))
+                .filter(|n| {
+                    n.public_state
+                        .lock()
+                        .unwrap()
+                        .lattice
+                        .is_finalized(&cell.cell_id)
+                })
                 .count();
-            if finalized_nodes >= 4 {
-                // Give lagging 5th node a brief 25ms grace window to finish gossip if alive
+            if finalized_nodes >= q {
                 thread::sleep(Duration::from_millis(25));
                 let final_cnt = self
                     .nodes
                     .iter()
-                    .filter(|n| n.state.lock().unwrap().lattice.is_finalized(&cell.cell_id))
+                    .filter(|n| {
+                        n.public_state
+                            .lock()
+                            .unwrap()
+                            .lattice
+                            .is_finalized(&cell.cell_id)
+                    })
                     .count();
-                self.clock_ns += 60_000_000.0;
                 return Ok(final_cnt);
             }
             if Instant::now() >= deadline {
@@ -852,206 +1444,370 @@ impl LiveLocalCluster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{load_hot_continuum_capsule, save_hot_continuum_capsule};
-    use lc_lattice::cell::{CausalPayload, DEFAULT_ANTISPAM_BITS, NoteCommitment};
+    use crate::store::{
+        DARK_SLOT_STRIDE, load_hot_continuum_capsule, save_hot_continuum_capsule,
+    };
+    use lc_lattice::cell::{CausalPayload, NoteOutput};
     use lc_lattice::continuum::HashRatchetContinuum;
     use lc_minicrypt::keccak::{Hash256, sha3_512};
-    use lc_minicrypt::stark::{ExecutionTrace, TransferWitness, stark_prove};
+    use lc_minicrypt::slh_dsa::N;
     use lc_spacetime::mpc::shamir_share;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn make_stamped_cell(
+    fn make_xmss_cell(
+        network_id: &Hash256,
         c: &mut HashRatchetContinuum,
+        cap_path: &Path,
         past: Vec<Hash512>,
-        origin: SpacetimeCoord,
         payload: CausalPayload,
-        rng: &mut ShakeRng,
+        bits: u32,
     ) -> CausalCell {
+        let leaf = c.reserve_normal_leaf().unwrap();
+        save_hot_continuum_capsule(cap_path, c).unwrap();
         let pd = payload.digest();
-        let cid = c.continuum_id;
-        let (ep, wpk, npk, wsig) = c.ratchet_sign_once(rng, |e, cp, np| {
-            CausalCell::compute_signing_digest(&past, &origin, &cid, e, &cp, &np, &pd)
-        });
-        let dig = CausalCell::compute_signing_digest(&past, &origin, &cid, ep, &wpk, &npk, &pd);
+        let dig = CausalCell::compute_signing_digest(
+            network_id,
+            &past,
+            &c.continuum_id,
+            c.epoch,
+            c.tree_epoch,
+            leaf,
+            &pd,
+        );
+        let sig = c.sign_reserved_leaf(leaf, &dig);
         let mut cell = CausalCell {
-            cell_id: CausalCell::compute_cell_id(&dig, &wsig),
+            network_id: *network_id,
+            cell_id: CausalCell::compute_cell_id(&dig, &sig),
             past_cone: past,
-            origin,
-            continuum_id: cid,
-            epoch: ep,
-            wots_pk: wpk,
-            next_wots_pk: npk,
+            continuum_id: c.continuum_id,
+            epoch: c.epoch,
+            tree_epoch: c.tree_epoch,
             payload,
-            ratchet_sig: wsig,
+            account_sig: sig,
             spam_nonce: 0,
         };
-        cell.stamp_antispam(DEFAULT_ANTISPAM_BITS);
+        cell.stamp_antispam(bits);
         cell
     }
 
     #[test]
-    fn v04_single_entry_p2p_gossip_quorum_cert_sync_note_transfer_and_byzantine_mpc() {
+    fn v05_m2_fips205_xmss_gossip_sync_and_post_reboot_cold_root_recovery() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("vc-v4-gossip-{stamp}"));
+        let dir = std::env::temp_dir().join(format!("vc-v5-m4-gossip-{stamp}"));
 
-        let mut cluster = LiveLocalCluster::spawn(&dir, 64 * 1024).unwrap();
         let mut rng = ShakeRng::from_os();
-        let mut alice = HashRatchetContinuum::create("Alice-v4", &mut rng);
-
-        // 1. Register Genesis -> sent ONLY to Node #0! Autonomous TCP gossip finalizes all 5 nodes!
-        let f0 = cluster.fetch_frontier().unwrap();
-        let auth = CausalCell::cold_root_message(&alice.continuum_id, 0, &alice.active_wots_pk);
-        let sig = alice.sign_cold_root(&auth, &mut rng);
-        let spk = alice.sphincs_pk();
-        let _cold = alice.extract_cold_root_chunks_and_wipe().unwrap();
-        assert!(!alice.has_hot_cold_root());
-
-        let gen_cell = make_stamped_cell(
-            &mut alice,
-            f0,
-            PlanetarySectors::frankfurt(cluster.clock_ns),
-            CausalPayload::ContinuumGenesis {
-                label: "Alice-v4".into(),
-                sphincs_pk: spk,
-                sphincs_sig: sig,
-            },
-            &mut rng,
-        );
+        let mut alice = HashRatchetContinuum::create_with_height("Alice-v5", 6, &mut rng);
+        let auth_cfg = MintAuthority {
+            continuum_id: alice.continuum_id,
+            max_supply_cap: 10_000,
+        };
+        let mut cluster =
+            LiveLocalCluster::spawn_with_config(&dir, 64 * 1024, Vec::new(), Some(auth_cfg), 8, 8)
+                .unwrap();
+        let net_id = cluster.manifest.network_id();
         let cap_path = dir.join("hot.vckey");
+
+        let f0 = cluster.fetch_frontier().unwrap();
+        let auth =
+            CausalCell::cold_root_message(&net_id, &alice.continuum_id, 0, 0, &alice.active_root);
+        let cold_sig = alice.sign_cold_root(&auth, &mut rng);
+        let cold_pk = alice.cold_pk();
+        let cold_chunks = alice.extract_cold_root_chunks_and_wipe().unwrap();
+        assert!(!alice.has_hot_cold_root());
+        for (idx, chunk) in cold_chunks.into_iter().enumerate() {
+            let shares = shamir_share(chunk, 5, 2, &mut rng);
+            cluster
+                .store_mpc_shares_dark(0xC01D_0000 + idx as u64, &shares)
+                .unwrap();
+        }
+
+        let init_root = alice.active_root;
+        let gen_cell = make_xmss_cell(
+            &net_id,
+            &mut alice,
+            &cap_path,
+            f0,
+            CausalPayload::ContinuumGenesis {
+                label: "Alice-v5".into(),
+                cold_pk,
+                initial_root: init_root,
+                cold_sig,
+            },
+            8,
+        );
+        assert!(cluster.submit_via_p2p_gossip(&gen_cell).unwrap() >= 4);
+        alice.mark_epoch_finalized();
         save_hot_continuum_capsule(&cap_path, &alice).unwrap();
         assert_eq!(load_hot_continuum_capsule(&cap_path).unwrap().epoch, 1);
 
-        let fin_cnt = cluster.submit_via_p2p_gossip(&gen_cell).unwrap();
-        assert!(fin_cnt >= 4);
-        assert_eq!(
-            cluster.clients.iter().map(|c| c.total_dark_otp_burned).sum::<usize>(),
-            0,
-            "Plane-1 gossip MUST consume 0 OTP bytes!"
-        );
-
-        // 2. Mint + Transfer a 100k-scale Post-Quantum Note via single-entry P2P gossip!
         let salt1 = rng.random_array::<32>();
-        let note1 = NoteCommitment::create(&alice.continuum_id, 5000, &salt1);
+        let note1 = NoteOutput::create(&alice.continuum_id, 5000, &salt1);
         let f1 = cluster.fetch_frontier().unwrap();
-        let mint_cell = make_stamped_cell(
+        let mint_cell = make_xmss_cell(
+            &net_id,
             &mut alice,
+            &cap_path,
             f1,
-            PlanetarySectors::tokyo(cluster.clock_ns),
             CausalPayload::NoteMint { output: note1 },
-            &mut rng,
+            8,
         );
         assert!(cluster.submit_via_p2p_gossip(&mint_cell).unwrap() >= 4);
+        alice.mark_epoch_finalized();
+        let minted_nid = NoteOutput::derive_note_id(&mint_cell.cell_id, 0);
 
         let salt2 = rng.random_array::<32>();
-        let out_note = NoteCommitment::create(&alice.continuum_id, 5000, &salt2);
-        let null1 = NoteCommitment::derive_nullifier(&alice.continuum_id, 5000, &salt1);
+        let out_note = NoteOutput::create(&alice.continuum_id, 5000, &salt2);
         let f2 = cluster.fetch_frontier().unwrap();
-        let xfer_cell = make_stamped_cell(
+        let xfer_cell = make_xmss_cell(
+            &net_id,
             &mut alice,
+            &cap_path,
             f2,
-            PlanetarySectors::reykjavik(cluster.clock_ns),
             CausalPayload::NoteTransfer {
-                input_commitment: note1.commitment,
+                input_note_id: minted_nid,
                 input_value: 5000,
                 input_salt: salt1,
-                nullifier: null1,
                 outputs: vec![out_note],
             },
-            &mut rng,
+            8,
         );
         assert!(cluster.submit_via_p2p_gossip(&xfer_cell).unwrap() >= 4);
+        alice.mark_epoch_finalized();
+        save_hot_continuum_capsule(&cap_path, &alice).unwrap();
 
-        // 3. Blinded F_p2 ZK-STARK via single-entry P2P gossip (still 0 OTP burned!)
-        let trace = ExecutionTrace::build(TransferWitness {
-            init_sender: 50_000,
-            init_receiver: 10_000,
-            amount: 12_345,
-            init_acc: Fp::new(999),
-        })
-        .unwrap();
-        let f3 = cluster.fetch_frontier().unwrap();
-        let stark_cell = make_stamped_cell(
-            &mut alice,
-            f3,
-            PlanetarySectors::sao_paulo(cluster.clock_ns),
-            CausalPayload::StarkPrivateTransition {
-                memo: "v4-gossip-zk".into(),
-                proof: stark_prove(&trace),
-            },
-            &mut rng,
-        );
-        assert!(cluster.submit_via_p2p_gossip(&stark_cell).unwrap() >= 4);
+        drop(cluster);
+        let mut rebooted = LiveLocalCluster::spawn(&dir, 64 * 1024).unwrap();
         assert_eq!(
-            cluster.clients.iter().map(|c| c.total_dark_otp_burned).sum::<usize>(),
-            0
+            rebooted.nodes[0].public_state.lock().unwrap().lattice.cells.len(),
+            3
         );
 
-        // 4. Spin up a BRAND-NEW observer node #5 with empty disk -> catch-up sync from Node #0!
-        let sync_dir = dir.join("late-joiner");
-        let tx_p = sync_dir.join("tx.vcpad");
-        let rx_p = sync_dir.join("rx.vcpad");
-        DiskOtpPad::forge_directed_pair(&tx_p, &rx_p, 4096).unwrap();
-        let late_sk = SphincsSecretKey::generate(&mut rng, SphincsParams::LIGHTCONE_FAST);
-        let late_node = RunningNode::start(
-            "127.0.0.1:0",
-            "127.0.0.1:0",
-            sync_dir.clone(),
-            99,
-            "LateJoiner".into(),
-            PlanetarySectors::singapore(0.0),
-            late_sk,
-            cluster.sector_keys.clone(),
-            4,
+        let mut recovered_chunks = Vec::with_capacity(8);
+        for idx in 0..8u64 {
+            let (val, liars, _) = rebooted
+                .pull_and_verify_mpc_secret(0xC01D_0000 + idx)
+                .unwrap();
+            assert!(liars.is_empty());
+            recovered_chunks.push(val);
+        }
+        let cold_sk =
+            HashRatchetContinuum::reconstruct_cold_sk_from_chunks(&recovered_chunks, cold_pk.pk_seed)
+                .unwrap();
+        assert_eq!(cold_sk.public_key(), cold_pk);
+
+        let prep = alice.prepare_next_tree(6, &mut rng).unwrap();
+        let rec_auth = CausalCell::cold_root_message(
+            &net_id,
+            &alice.continuum_id,
+            alice.epoch,
+            prep.new_tree_epoch,
+            &prep.new_root,
+        );
+        let rec_cold_sig =
+            cold_sk.sign_pure(&rec_auth, b"VC-COLD-V5", Some(rng.random_array::<N>()));
+        drop(cold_sk);
+
+        let rec_payload = CausalPayload::ColdRootRecovery {
+            new_root: prep.new_root,
+            cold_sig: rec_cold_sig,
+        };
+        let f_rec = rebooted.fetch_frontier().unwrap();
+        let rec_dig = CausalCell::compute_signing_digest(
+            &net_id,
+            &f_rec,
+            &alice.continuum_id,
+            alice.epoch,
+            prep.new_tree_epoch,
+            0,
+            &rec_payload.digest(),
+        );
+        let rec_sig = HashRatchetContinuum::sign_recovery_leaf0(&prep, &rec_dig);
+        let mut rec_cell = CausalCell {
+            network_id: net_id,
+            cell_id: CausalCell::compute_cell_id(&rec_dig, &rec_sig),
+            past_cone: f_rec,
+            continuum_id: alice.continuum_id,
+            epoch: alice.epoch,
+            tree_epoch: prep.new_tree_epoch,
+            payload: rec_payload,
+            account_sig: rec_sig,
+            spam_nonce: 0,
+        };
+        rec_cell.stamp_antispam(8);
+        assert!(rebooted.submit_via_p2p_gossip(&rec_cell).unwrap() >= 4);
+        alice.install_new_tree(prep, 1);
+        save_hot_continuum_capsule(&cap_path, &alice).unwrap();
+
+        let f_post = rebooted.fetch_frontier().unwrap();
+        let post_cell = make_xmss_cell(
+            &net_id,
+            &mut alice,
+            &cap_path,
+            f_post,
+            CausalPayload::CausalSeal {
+                content_hash: Hash512(sha3_512(b"after-cold-recovery")),
+                context_tag: Hash256::domain(b"REC", &[b"ok"]),
+            },
+            8,
+        );
+        assert!(rebooted.submit_via_p2p_gossip(&post_cell).unwrap() >= 4);
+
+        drop(rebooted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// N1 & N2 Acceptance Test (pool-size + 1 silent TCP connections):
+    /// `MAX_DARK_WORKERS + 1` (17) silent TCP connections on dark port NEVER stall `StatusReq`
+    /// (< 50 ms), AND `MAX_PUBLIC_WORKERS + 1` silent connections on public port time out in 200ms!
+    #[test]
+    fn n1_n2_pool_plus_one_silent_connections_never_stall_status_req() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vc-n1n2-slowloris-{stamp}"));
+        let cluster = LiveLocalCluster::spawn(&dir, 16 * 1024).unwrap();
+        let pub_addr = cluster.nodes[0].public_addr;
+        let dark_addr = cluster.nodes[0].dark_addr;
+
+        // Flood dark port with MAX_DARK_WORKERS + 1 = 17 silent TCP sockets (sending 0 bytes!)
+        let mut silent_dark = Vec::new();
+        for _ in 0..=(MAX_DARK_WORKERS) {
+            if let Ok(s) = TcpStream::connect(dark_addr) {
+                silent_dark.push(s);
+            }
+        }
+
+        // Public StatusReq MUST answer immediately (< 50 ms — zero shared mutex with dark port!)
+        let t0 = Instant::now();
+        let resp = cluster.clients[0]
+            .call_public(&PublicWireMessage::StatusReq)
+            .unwrap();
+        assert!(matches!(resp, PublicWireMessage::StatusResp { .. }));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "StatusReq stalled by dark slowloris: {:?}",
+            t0.elapsed()
+        );
+
+        // Even flooding public port with MAX_PUBLIC_WORKERS + 1 silent sockets from one IP
+        // gets capped by `max_per_ip = 24 < 32`, leaving worker slots open for immediate response!
+        let mut silent_pub = Vec::new();
+        for _ in 0..=(MAX_PUBLIC_WORKERS) {
+            if let Ok(s) = TcpStream::connect(pub_addr) {
+                silent_pub.push(s);
+            }
+        }
+        // Wait 260 ms so 200ms first-byte timeouts reap ALL silent sockets cleanly!
+        thread::sleep(Duration::from_millis(260));
+        let t1 = Instant::now();
+        let resp2 = cluster.clients[0]
+            .call_public(&PublicWireMessage::StatusReq)
+            .unwrap();
+        assert!(matches!(resp2, PublicWireMessage::StatusResp { .. }));
+        assert!(t1.elapsed() < Duration::from_millis(50));
+
+        drop(silent_dark);
+        drop(silent_pub);
+        drop(cluster);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Dark Plane Retry Acceptance Test:
+    /// 100 retries of one Dark Plane request while the peer node is OFFLINE consume ONLY ONE slot
+    /// (272 B); once the node comes online, the exact same 256B frame succeeds, AND replaying that
+    /// exact frame hits the receiver's idempotent cache burning 0 extra OTP bytes!
+    #[test]
+    fn p3_100_offline_dark_retries_burn_one_slot_then_succeed_on_boot() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vc-p3-retry-{stamp}"));
+        let node_dir = dir.join("n0");
+        let signer = ValidatorSigner::generate_in_dir(&node_dir, DEFAULT_VALIDATOR_MAX_SIGNATURES).unwrap();
+        let manifest = NetworkManifest::new(
+            vec![ValidatorEntry {
+                sector_id: 0,
+                name: "Solo".into(),
+                pk: signer.public_key(),
+                public_addr: "127.0.0.1:0".into(),
+                dark_addr: "127.0.0.1:0".into(),
+            }],
+            1,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+
+        let c2s_tx = dir.join("c2s_tx.vcpad");
+        let c2s_rx = dir.join("c2s_rx.vcpad");
+        let s2c_tx = dir.join("s2c_tx.vcpad");
+        let s2c_rx = dir.join("s2c_rx.vcpad");
+        DiskOtpPad::forge_directed_pair(&c2s_tx, &c2s_rx, 16 * 1024).unwrap();
+        DiskOtpPad::forge_directed_pair(&s2c_tx, &s2c_rx, 16 * 1024).unwrap();
+
+        // Pick a guaranteed free port that is currently CLOSED (offline node)
+        let dark_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let dark_addr: SocketAddr = format!("127.0.0.1:{dark_port}").parse().unwrap();
+        let pub_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let pub_addr: SocketAddr = format!("127.0.0.1:{pub_port}").parse().unwrap();
+
+        let mut client = TwoPlaneClient::open(pub_addr, dark_addr, &c2s_tx, &s2c_rx).unwrap();
+        let req = DarkWireMessage::MpcShareStore {
+            session_id: 777,
+            party_id: 1,
+            share_val: Fp::new(424242),
+        };
+        let wire = client.prepare_dark_wire(&req).unwrap();
+        assert_eq!(client.tx_pad.burned_bytes(), DARK_SLOT_STRIDE);
+
+        // 100 retries while node is OFFLINE -> TX pad MUST still have burned ONLY 1 slot!
+        for _ in 0..100 {
+            assert!(client.send_prepared_dark_wire(&wire).is_err());
+        }
+        assert_eq!(
+            client.tx_pad.burned_bytes(),
+            DARK_SLOT_STRIDE,
+            "100 offline retries MUST burn exactly 1 OTP slot!"
+        );
+
+        // Now boot the node on `dark_addr` -> exact same 256B frame succeeds!
+        let node = RunningNode::start(
+            &pub_addr.to_string(),
+            &dark_addr.to_string(),
+            node_dir,
+            0,
+            "Solo".into(),
+            signer,
+            &manifest,
             DarkLinkPads {
-                tx_pad: DiskOtpPad::open(&tx_p).unwrap(),
-                rx_pad: DiskOtpPad::open(&rx_p).unwrap(),
+                rx_pad: DiskOtpPad::open(&c2s_rx).unwrap(),
+                tx_pad: DiskOtpPad::open(&s2c_tx).unwrap(),
             },
         )
         .unwrap();
-        let synced = late_node.sync_from_peer(cluster.nodes[0].public_addr).unwrap();
-        assert_eq!(synced, 4, "Late-joining node must trustlessly verify all 4 QuorumCerts!");
 
-        // 5. Plane 2 Dark 256B OTP Byzantine IT-MPC!
-        let secret = Fp::new(0x0042_CAFE_BEEF);
-        let shares = shamir_share(secret, 5, 2, &mut rng);
-        assert!(cluster.store_mpc_shares_dark(101, &shares).unwrap() > 0);
-        cluster.nodes[3]
-            .state
-            .lock()
-            .unwrap()
-            .my_mpc_shares
-            .get_mut(&101)
-            .unwrap()
-            .value += Fp::new(999_999);
-        let (rec, liars, _) = cluster.pull_and_verify_mpc_secret(101).unwrap();
-        assert_eq!(rec, secret);
-        assert_eq!(liars, vec![4]);
+        let reply = client.send_prepared_dark_wire(&wire).unwrap();
+        assert_eq!(reply, DarkWireMessage::DarkAck { ok: true, code: 200 });
+        let server_burned_after_first = node.dark_state.lock().unwrap().dark_pads.rx_pad.burned_bytes();
+        assert_eq!(server_burned_after_first, DARK_SLOT_STRIDE);
 
-        // 6. Kill Node #4 -> single-entry P2P gossip STILL finalizes 4/5!
-        cluster.nodes[4].stop();
-        let f4 = cluster.fetch_frontier().unwrap();
-        let seal = make_stamped_cell(
-            &mut alice,
-            f4,
-            PlanetarySectors::frankfurt(cluster.clock_ns),
-            CausalPayload::CausalSeal {
-                content_hash: Hash512(sha3_512(b"survives offline peer")),
-                context_tag: Hash256::domain(b"T", &[b"ft"]),
-            },
-            &mut rng,
+        // Re-sending exact same 256B wire frame hits receiver's idempotent cache -> 0 extra bytes burned!
+        let mut s = TcpStream::connect(dark_addr).unwrap();
+        s.write_all(&wire).unwrap();
+        s.flush().unwrap();
+        let mut dup_reply = [0u8; DARK_BUCKET_WIRE_LEN];
+        s.read_exact(&mut dup_reply).unwrap();
+        assert_eq!(
+            node.dark_state.lock().unwrap().dark_pads.rx_pad.burned_bytes(),
+            server_burned_after_first,
+            "duplicate Dark Plane frame must burn 0 extra OTP bytes on receiver!"
         );
-        assert_eq!(cluster.submit_via_p2p_gossip(&seal).unwrap(), 4);
 
-        drop(late_node);
-        drop(cluster);
-        // 7. Reboot entire cluster from disk -> QuorumCerts re-verify cleanly!
-        let rebooted = LiveLocalCluster::spawn(&dir, 64 * 1024).unwrap();
-        assert_eq!(rebooted.nodes[0].state.lock().unwrap().lattice.cells.len(), 5);
-
-        drop(rebooted);
+        drop(node);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,172 +1,336 @@
-//! Hash-Ratchet Identity Continuum — ZERO static addresses, ZERO BIP-39 seed phrases, ZERO hot SPHINCS+ keys!
+//! XMSS-Tree Account Continuum (`v0.5`) — FIPS 205 WOTS+/XMSS + Cold `SLH-DSA-SHAKE-128f` Root.
 //!
-//! v0.3 Security Hardening:
-//! - `sphincs_sk` is `Option<SphincsSecretKey>`: after signing Genesis, callers call
-//!   `shatter_cold_root_and_wipe` to split the cold SPHINCS+ root into `(t, n)` Shamir IT-MPC
-//!   recovery shares and IMMEDIATELY DROP & ZEROIZE `sphincs_sk`!
-//! - Hot disk capsules (`operator.vckey`) store ONLY the public `sphincs_pk` + the single
-//!   current unburned ephemeral `WotsOneTimeKey` — ZERO static reusable private keys on hot disk!
+//! Design (per Milestone 2 / K4 / P4):
+//! - Reuses exact FIPS 205 WOTS+ & XMSS primitives (`lc_minicrypt::slh_dsa`).
+//! - Account holds a tree of `2^h` one-time WOTS+ leaves (`h = 10` -> 1,024 leaves default;
+//!   `h = 5..=12` allowed). Public tree nodes are cached on disk (`operator.xmsscache`) so signing
+//!   is O(h) (< 0.5 ms) instead of recomputing 1,024 WOTS+ keys.
+//! - Monotonic `next_leaf_idx` is reserved & fsynced to disk BEFORE computing any signature.
+//! - The last 8 leaves (`ACCOUNT_ROLLOVER_RESERVE`) are strictly reserved for planned `TreeRollover`,
+//!   so routine root rotation never requires reassembling the cold `SLH-DSA-SHAKE-128f` key.
+//! - Cold `SLH-DSA-SHAKE-128f` root is shattered into Dark OTP IT-MPC shares and zeroized after
+//!   Genesis; only reassembled offline for emergency `ColdRootRecovery` (e.g., backup restore or
+//!   compromise).
 
 use lc_minicrypt::entropy::{ShakeRng, zeroize_bytes};
 use lc_minicrypt::field::Fp;
 use lc_minicrypt::keccak::{Hash256, Hash512};
-use lc_minicrypt::sphincs::{SphincsParams, SphincsPublicKey, SphincsSecretKey, SphincsSignature};
-use lc_minicrypt::wots::{WotsAddress, WotsOneTimeKey, WotsPublicKey, WotsSignature};
+use lc_minicrypt::slh_dsa::{
+    ACCOUNT_ROLLOVER_RESERVE, ACCOUNT_XMSS_DEFAULT_HEIGHT, N, SlhPublicKey, SlhSecretKey,
+    SlhSignature, XmssAccountRoot, XmssAccountSig, xmss_account_build_cache,
+    xmss_account_sign_with_cache,
+};
 
-/// Mutable Hash-Ratchet Identity (no static address, no algebraic keys, no hot cold-root).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountError {
+    NormalLeavesExhaustedNeedRollover,
+    RolloverLeavesExhaustedNeedColdRecovery,
+    InvalidTreeHeight(u8),
+    ColdKeyAlreadyWiped,
+}
+
+/// XMSS-tree-backed Continuum identity with cold FIPS 205 `SLH-DSA-SHAKE-128f` root.
 pub struct HashRatchetContinuum {
     pub label: String,
     pub continuum_id: Hash512,
-    sphincs_pk: SphincsPublicKey,
-    /// Present ONLY during initial Genesis ceremony (or temporary offline recovery), then wiped!
-    sphincs_sk: Option<SphincsSecretKey>,
+    cold_pk: SlhPublicKey,
+    /// Present ONLY during initial Genesis ceremony (or temporary emergency recovery), then wiped.
+    cold_sk: Option<SlhSecretKey>,
     pub epoch: u64,
-    active_wots: Option<WotsOneTimeKey>,
-    pub active_wots_pk: WotsPublicKey,
+    pub tree_epoch: u64,
+    pub active_root: XmssAccountRoot,
+    active_sk_seed: [u8; N],
+    /// Monotonic counter of the NEXT leaf index to reserve (reserved & fsynced BEFORE signing!).
+    pub next_leaf_idx: u32,
+    /// Public 1-indexed binary heap of XMSS tree nodes (`len = 2^(height+1)`).
+    pub tree_cache: Vec<[u8; N]>,
+}
+
+impl Drop for HashRatchetContinuum {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.active_sk_seed);
+    }
+}
+
+/// Pending next XMSS tree prepared for a planned `TreeRollover`.
+pub struct PreparedRolloverTree {
+    pub new_tree_epoch: u64,
+    pub new_root: XmssAccountRoot,
+    pub new_sk_seed: [u8; N],
+    pub new_cache: Vec<[u8; N]>,
+}
+
+impl Drop for PreparedRolloverTree {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.new_sk_seed);
+    }
 }
 
 impl HashRatchetContinuum {
-    /// Creates a brand-new Continuum anchored by a fresh stateless SPHINCS+ root + epoch-0 WOTS+ key.
+    pub fn derive_continuum_id(cold_pk: &SlhPublicKey) -> Hash512 {
+        Hash512::domain(b"VC-CONTINUUM-ID-V5", &[&cold_pk.pk_seed, &cold_pk.pk_root])
+    }
+
+    /// Creates a brand-new Continuum with default height `h = 10` (1,024 leaves).
     pub fn create(label: impl Into<String>, rng: &mut ShakeRng) -> Self {
-        let sphincs_sk = SphincsSecretKey::generate(rng, SphincsParams::LIGHTCONE_FAST);
-        let spk = sphincs_sk.public_key();
-        let continuum_id = Hash512::domain(
-            b"VIBECODED-CONTINUUM-ID",
-            &[&spk.pk_seed, &spk.root.0],
-        );
-        let init_wots = WotsOneTimeKey::generate(
-            rng,
-            WotsAddress {
-                layer: 0,
-                tree: 0,
-                keypair: 0,
-            },
-        );
-        let active_wots_pk = init_wots.public_key();
+        Self::create_with_height(label, ACCOUNT_XMSS_DEFAULT_HEIGHT, rng)
+    }
+
+    /// Creates a Continuum with explicit XMSS height `h` (`5..=12`).
+    pub fn create_with_height(
+        label: impl Into<String>,
+        height: u8,
+        rng: &mut ShakeRng,
+    ) -> Self {
+        assert!(XmssAccountRoot::is_valid_height(height));
+        let cold_sk = SlhSecretKey::generate(rng);
+        let cold_pk = cold_sk.public_key();
+        let continuum_id = Self::derive_continuum_id(&cold_pk);
+
+        let active_sk_seed = rng.random_array::<N>();
+        let active_pk_seed = rng.random_array::<N>();
+        let tree_cache = xmss_account_build_cache(&active_sk_seed, &active_pk_seed, 0, height);
+        let active_root = XmssAccountRoot {
+            pk_seed: active_pk_seed,
+            root: tree_cache[1],
+            height,
+        };
 
         Self {
             label: label.into(),
             continuum_id,
-            sphincs_pk: spk,
-            sphincs_sk: Some(sphincs_sk),
+            cold_pk,
+            cold_sk: Some(cold_sk),
             epoch: 0,
-            active_wots: Some(init_wots),
-            active_wots_pk,
+            tree_epoch: 0,
+            active_root,
+            active_sk_seed,
+            next_leaf_idx: 0,
+            tree_cache,
         }
     }
 
-    pub fn sphincs_pk(&self) -> SphincsPublicKey {
-        self.sphincs_pk
+    pub fn cold_pk(&self) -> SlhPublicKey {
+        self.cold_pk
     }
 
     pub fn has_hot_cold_root(&self) -> bool {
-        self.sphincs_sk.is_some()
+        self.cold_sk.is_some()
     }
 
-    /// Signs a cold-root authorization (Genesis or Recovery) with stateless SPHINCS+.
-    pub fn sign_cold_root(&self, msg: &[u8], rng: &mut ShakeRng) -> SphincsSignature {
-        self.sphincs_sk
+    pub fn remaining_normal_leaves(&self) -> u32 {
+        let limit = self
+            .active_root
+            .leaf_count()
+            .saturating_sub(ACCOUNT_ROLLOVER_RESERVE);
+        limit.saturating_sub(self.next_leaf_idx)
+    }
+
+    /// Signs a cold-root authorization (Genesis or Recovery) with FIPS 205 `SLH-DSA-SHAKE-128f`.
+    pub fn sign_cold_root(&self, msg: &[u8], rng: &mut ShakeRng) -> SlhSignature {
+        let sk = self
+            .cold_sk
             .as_ref()
-            .expect("cold SPHINCS+ root has already been shattered/wiped from hot memory!")
-            .sign(msg, rng)
+            .expect("cold SLH-DSA root has already been shattered/wiped from hot memory");
+        let addrnd = rng.random_array::<N>();
+        sk.sign_pure(msg, b"VC-COLD-V5", Some(addrnd))
     }
 
-    /// Exports raw cold-root secret chunks (16 x u32 -> Fp) for offline IT-MPC Shamir sharding,
-    /// then IMMEDIATELY DROPS & VOLATILE-ZEROIZES `self.sphincs_sk` from hot memory!
-    /// Enforces security invariant: ZERO static reusable private keys on hot disk!
+    /// Exports cold SLH-DSA secret seeds as 8 `Fp` chunks (`sk_seed(16B) || sk_prf(16B)`) for
+    /// Shamir IT-MPC sharding, then IMMEDIATELY drops & zeroizes `self.cold_sk`!
     pub fn extract_cold_root_chunks_and_wipe(&mut self) -> Option<Vec<Fp>> {
-        let sk = self.sphincs_sk.take()?;
+        let sk = self.cold_sk.take()?;
         let (mut s_sk, mut s_prf, _) = sk.export_seeds();
-        let mut chunks = Vec::with_capacity(16);
+        let mut chunks = Vec::with_capacity(8);
         for c in s_sk.chunks_exact(4).chain(s_prf.chunks_exact(4)) {
             let v = u32::from_le_bytes(c.try_into().unwrap()) as u64;
             chunks.push(Fp::new(v));
         }
         zeroize_bytes(&mut s_sk);
         zeroize_bytes(&mut s_prf);
-        drop(sk); // volatile zeroization in SphincsSecretKey::drop!
+        drop(sk);
         Some(chunks)
     }
 
-    /// Reconstructs a HOT Continuum capsule from disk — contains ZERO `sphincs_sk` secret bytes!
+    /// Reconstructs a temporary cold `SlhSecretKey` from the 8 IT-MPC `Fp` chunks + public `pk_seed`.
+    pub fn reconstruct_cold_sk_from_chunks(
+        chunks: &[Fp],
+        pk_seed: [u8; N],
+    ) -> Result<SlhSecretKey, &'static str> {
+        if chunks.len() != 8 {
+            return Err("expected 8 cold-root Fp chunks");
+        }
+        let mut raw = [0u8; 32];
+        for (i, ch) in chunks.iter().enumerate() {
+            let v = ch.as_u64();
+            if v > u32::MAX as u64 {
+                return Err("corrupt cold-root chunk exceeds u32");
+            }
+            raw[i * 4..(i + 1) * 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        let sk_seed: [u8; N] = raw[0..16].try_into().unwrap();
+        let sk_prf: [u8; N] = raw[16..32].try_into().unwrap();
+        zeroize_bytes(&mut raw);
+        Ok(SlhSecretKey::from_seeds(sk_seed, sk_prf, pk_seed))
+    }
+
+    /// Reconstructs a hot account capsule from disk (plus optional pre-loaded public tree cache).
     pub fn from_hot_persisted(
         label: String,
-        sphincs_pk: SphincsPublicKey,
+        cold_pk: SlhPublicKey,
         epoch: u64,
-        wots_sk_seed: [u8; 32],
-        wots_pk_seed: [u8; 32],
-        wots_addr: WotsAddress,
+        tree_epoch: u64,
+        active_root: XmssAccountRoot,
+        active_sk_seed: [u8; N],
+        next_leaf_idx: u32,
+        cached_nodes: Option<Vec<[u8; N]>>,
     ) -> Self {
-        let continuum_id = Hash512::domain(
-            b"VIBECODED-CONTINUUM-ID",
-            &[&sphincs_pk.pk_seed, &sphincs_pk.root.0],
-        );
-        let wots = WotsOneTimeKey::from_seeds(wots_sk_seed, wots_pk_seed, wots_addr);
-        let active_wots_pk = wots.public_key();
+        let continuum_id = Self::derive_continuum_id(&cold_pk);
+        let expected_len = 2usize << active_root.height;
+        let tree_cache = match cached_nodes {
+            Some(c) if c.len() == expected_len && c[1] == active_root.root => c,
+            _ => xmss_account_build_cache(
+                &active_sk_seed,
+                &active_root.pk_seed,
+                tree_epoch,
+                active_root.height,
+            ),
+        };
         Self {
             label,
             continuum_id,
-            sphincs_pk,
-            sphincs_sk: None,
+            cold_pk,
+            cold_sk: None,
             epoch,
-            active_wots: Some(wots),
-            active_wots_pk,
+            tree_epoch,
+            active_root,
+            active_sk_seed,
+            next_leaf_idx,
+            tree_cache,
         }
     }
 
-    /// Exports ONLY hot public root + current unburned ephemeral WOTS+ state (0 static secret keys!).
+    /// Exports hot capsule fields (ZERO cold SLH-DSA secret bytes).
     pub fn export_hot_persisted(
         &self,
-    ) -> (String, SphincsPublicKey, u64, [u8; 32], [u8; 32], WotsAddress) {
-        let (w_sk, w_pk, w_addr) = self
-            .active_wots
-            .as_ref()
-            .expect("active WOTS key missing")
-            .export_seeds();
+    ) -> (
+        String,
+        SlhPublicKey,
+        u64,
+        u64,
+        XmssAccountRoot,
+        [u8; N],
+        u32,
+    ) {
         (
             self.label.clone(),
-            self.sphincs_pk,
+            self.cold_pk,
             self.epoch,
-            w_sk,
-            w_pk,
-            w_addr,
+            self.tree_epoch,
+            self.active_root,
+            self.active_sk_seed,
+            self.next_leaf_idx,
         )
     }
 
-    /// Prepares the NEXT ephemeral WOTS+ key, signs `cell_digest` by **permanently consuming**
-    /// the current WOTS+ key, and advances the ratchet epoch!
-    pub fn ratchet_sign_once<F>(
-        &mut self,
+    /// Reserves the next leaf index for a normal cell (`leaf_idx < 2^h - 8`).
+    /// CALLER MUST persist & fsync the updated `next_leaf_idx` to disk BEFORE calling `sign_leaf`!
+    pub fn reserve_normal_leaf(&mut self) -> Result<u32, AccountError> {
+        let limit = self
+            .active_root
+            .leaf_count()
+            .saturating_sub(ACCOUNT_ROLLOVER_RESERVE);
+        if self.next_leaf_idx >= limit {
+            return Err(AccountError::NormalLeavesExhaustedNeedRollover);
+        }
+        let leaf = self.next_leaf_idx;
+        self.next_leaf_idx += 1;
+        Ok(leaf)
+    }
+
+    /// Reserves one of the last 8 leaves (`[2^h - 8 .. 2^h)`) for a planned `TreeRollover`.
+    /// CALLER MUST persist & fsync `next_leaf_idx` to disk BEFORE signing!
+    pub fn reserve_rollover_leaf(&mut self) -> Result<u32, AccountError> {
+        let total = self.active_root.leaf_count();
+        let start = total.saturating_sub(ACCOUNT_ROLLOVER_RESERVE);
+        let leaf = self.next_leaf_idx.max(start);
+        if leaf >= total {
+            return Err(AccountError::RolloverLeavesExhaustedNeedColdRecovery);
+        }
+        self.next_leaf_idx = leaf + 1;
+        Ok(leaf)
+    }
+
+    /// Prepares a fresh next XMSS tree for `TreeRollover` or `ColdRootRecovery` at `tree_epoch + 1`.
+    pub fn prepare_next_tree(
+        &self,
+        new_height: u8,
         rng: &mut ShakeRng,
-        build_digest: F,
-    ) -> (u64, WotsPublicKey, WotsPublicKey, WotsSignature)
-    where
-        F: FnOnce(u64, WotsPublicKey, WotsPublicKey) -> Hash256,
-    {
-        let current_epoch = self.epoch;
-        let current_key = self
-            .active_wots
-            .take()
-            .expect("ratchet key already consumed");
-        let current_pk = current_key.public_key();
+    ) -> Result<PreparedRolloverTree, AccountError> {
+        if !XmssAccountRoot::is_valid_height(new_height) {
+            return Err(AccountError::InvalidTreeHeight(new_height));
+        }
+        let new_tree_epoch = self.tree_epoch + 1;
+        let new_sk_seed = rng.random_array::<N>();
+        let new_pk_seed = rng.random_array::<N>();
+        let new_cache =
+            xmss_account_build_cache(&new_sk_seed, &new_pk_seed, new_tree_epoch, new_height);
+        let new_root = XmssAccountRoot {
+            pk_seed: new_pk_seed,
+            root: new_cache[1],
+            height: new_height,
+        };
+        Ok(PreparedRolloverTree {
+            new_tree_epoch,
+            new_root,
+            new_sk_seed,
+            new_cache,
+        })
+    }
 
-        let next_key = WotsOneTimeKey::generate(
-            rng,
-            WotsAddress {
-                layer: 0,
-                tree: current_epoch + 1,
-                keypair: 0,
-            },
-        );
-        let next_pk = next_key.public_key();
+    /// Signs a 32-byte canonical signing digest using an ALREADY-RESERVED `leaf_idx` on the active tree.
+    pub fn sign_reserved_leaf(&self, leaf_idx: u32, signing_digest: &Hash256) -> XmssAccountSig {
+        xmss_account_sign_with_cache(
+            &self.active_sk_seed,
+            &self.active_root.pk_seed,
+            self.tree_epoch,
+            self.active_root.height,
+            leaf_idx,
+            &signing_digest.0,
+            &self.tree_cache,
+        )
+    }
 
-        let digest = build_digest(current_epoch, current_pk, next_pk);
-        let sig = current_key.sign_once(&digest.0);
+    /// Signs leaf `0` of a prepared next tree (used for `ColdRootRecovery`).
+    pub fn sign_recovery_leaf0(
+        prepared: &PreparedRolloverTree,
+        signing_digest: &Hash256,
+    ) -> XmssAccountSig {
+        xmss_account_sign_with_cache(
+            &prepared.new_sk_seed,
+            &prepared.new_root.pk_seed,
+            prepared.new_tree_epoch,
+            prepared.new_root.height,
+            0,
+            &signing_digest.0,
+            &prepared.new_cache,
+        )
+    }
 
-        self.epoch = current_epoch + 1;
-        self.active_wots_pk = next_pk;
-        self.active_wots = Some(next_key);
+    /// Activates a prepared rollover/recovery tree locally AFTER the cell finalizes.
+    /// `initial_next_leaf` is `0` for `TreeRollover` and `1` for `ColdRootRecovery` (since leaf 0 signed recovery).
+    pub fn install_new_tree(&mut self, prepared: PreparedRolloverTree, initial_next_leaf: u32) {
+        zeroize_bytes(&mut self.active_sk_seed);
+        self.tree_epoch = prepared.new_tree_epoch;
+        self.active_root = prepared.new_root;
+        self.active_sk_seed = prepared.new_sk_seed;
+        self.tree_cache = prepared.new_cache.clone();
+        self.next_leaf_idx = initial_next_leaf;
+        self.epoch += 1;
+    }
 
-        (current_epoch, current_pk, next_pk, sig)
+    /// Advances `epoch` locally after a normal cell finalizes.
+    pub fn mark_epoch_finalized(&mut self) {
+        self.epoch += 1;
     }
 }

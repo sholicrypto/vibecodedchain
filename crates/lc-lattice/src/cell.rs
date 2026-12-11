@@ -1,30 +1,32 @@
-//! Causal Cell v0.4 — with SHAKE256 Anti-Spam Stamp, Minicrypt Shielded Notes, and QuorumCert.
+//! Causal Cell v0.5 — FIPS 205 `SLH-DSA-SHAKE-128f` & XMSS Account Tree Cells.
 //!
-//! Zero legacy blockchain standards: no blocks, no gas, no EVM, no UTXO scripts, no PoW mining.
+//! Structural improvements in Milestone 2:
+//! - Eliminated `wots_pk` / `next_wots_pk` ratchet fields completely: every cell carries a
+//!   720-byte (at h=10) FIPS 205 `XmssAccountSig` (`leaf_idx`, WOTS+ chains, Merkle auth path).
+//! - Added `TreeRollover` (signed by last 8 reserved leaves) and updated `ContinuumGenesis` &
+//!   `ColdRootRecovery` to exact NIST FIPS 205 `SLH-DSA-SHAKE-128f`.
+//! - `cell_id` covers EVERY byte of the cell except `spam_nonce` (including `network_id`,
+//!   `tree_epoch`, `leaf_idx`, full canonical `payload`, and full `account_sig`).
 
 use lc_minicrypt::keccak::{Hash256, Hash512, Sponge};
-use lc_minicrypt::sphincs::{SphincsPublicKey, SphincsSignature};
-use lc_minicrypt::stark::StarkProof;
-use lc_minicrypt::wots::{WotsPublicKey, WotsSignature};
-use lc_spacetime::qvault::QuantumRedemptionReceipt;
-use lc_spacetime::relativistic::{RelativisticCommitTranscript, SpacetimeCoord};
+use lc_minicrypt::slh_dsa::{SlhPublicKey, SlhSignature, XmssAccountRoot, XmssAccountSig};
 
-/// Default client-side anti-spam friction: 12 leading zero bits (~4,096 SHAKE256 hashes ~ 0.4 ms).
-/// Invisible to honest humans, stops 1M-cell gasless spam floods cold!
-pub const DEFAULT_ANTISPAM_BITS: u32 = 12;
+/// Default client-side anti-spam friction for normal cells (16 leading zero bits).
+pub const DEFAULT_ANTISPAM_BITS: u32 = 16;
+/// Heavier anti-spam friction for free `ContinuumGenesis` registration (22 leading zero bits).
+pub const DEFAULT_GENESIS_ANTISPAM_BITS: u32 = 22;
 
-/// Pure-Minicrypt Note Commitment (`SHA3-512`) for scalable 100k-user value transfers without UTXO scripts.
+/// Transparent Post-Quantum Hash Note output (`commitment` binds owner continuum, value, and salt).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NoteCommitment {
+pub struct NoteOutput {
     pub commitment: Hash512,
-    /// Public value for Plane-1 transparent post-quantum notes (0 if private IT-MPC/STARK backed).
     pub public_value: u64,
 }
 
-impl NoteCommitment {
+impl NoteOutput {
     pub fn create(owner_continuum: &Hash512, value: u64, salt: &[u8; 32]) -> Self {
         let commitment = Hash512::domain(
-            b"VC-MINICRYPT-NOTE-COMM",
+            b"VC-MINICRYPT-NOTE-COMM-V5",
             &[&owner_continuum.0, &value.to_le_bytes(), salt],
         );
         Self {
@@ -33,152 +35,195 @@ impl NoteCommitment {
         }
     }
 
-    pub fn derive_nullifier(owner_continuum: &Hash512, value: u64, salt: &[u8; 32]) -> Hash512 {
+    pub fn derive_note_id(cell_id: &Hash512, output_index: u32) -> Hash512 {
         Hash512::domain(
-            b"VC-MINICRYPT-NOTE-NULLIFIER",
-            &[&owner_continuum.0, &value.to_le_bytes(), salt],
+            b"VC-NOTE-ID-V5",
+            &[&cell_id.0, &output_index.to_le_bytes()],
+        )
+    }
+
+    pub fn derive_genesis_note_id(network_id: &Hash256, index: u32) -> Hash512 {
+        Hash512::domain(
+            b"VC-GENESIS-NOTE-ID-V5",
+            &[&network_id.0, &index.to_le_bytes()],
         )
     }
 }
 
-/// Payload embedded in a Causal Cell (every variant derives strictly from Pillars 1, 2, or 3).
+/// Out-of-band recipient handoff receipt for spending a received transparent note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteReceipt {
+    pub note_id: Hash512,
+    pub value: u64,
+    pub salt: [u8; 32],
+}
+
+impl NoteReceipt {
+    pub fn to_hex(&self) -> String {
+        let mut raw = Vec::with_capacity(64 + 8 + 32);
+        raw.extend_from_slice(&self.note_id.0);
+        raw.extend_from_slice(&self.value.to_le_bytes());
+        raw.extend_from_slice(&self.salt);
+        let mut out = String::with_capacity(raw.len() * 2);
+        for b in raw {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, &'static str> {
+        let s = s.trim();
+        if s.len() != (64 + 8 + 32) * 2 {
+            return Err("invalid receipt hex length");
+        }
+        let mut bytes = [0u8; 104];
+        for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+            let hi = hex_nibble(chunk[0]).ok_or("invalid hex char")?;
+            let lo = hex_nibble(chunk[1]).ok_or("invalid hex char")?;
+            bytes[i] = (hi << 4) | lo;
+        }
+        let note_id = Hash512(bytes[0..64].try_into().unwrap());
+        let value = u64::from_le_bytes(bytes[64..72].try_into().unwrap());
+        let salt: [u8; 32] = bytes[72..104].try_into().unwrap();
+        Ok(Self {
+            note_id,
+            value,
+            salt,
+        })
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Consensus-layer Causal Cell payloads (strictly pure Minicrypt).
 #[derive(Clone, Debug)]
 pub enum CausalPayload {
-    /// Registers a new Hash-Ratchet Continuum root using stateless SPHINCS+.
+    /// Registers a new Continuum anchored by a cold FIPS 205 `SLH-DSA-SHAKE-128f` root and
+    /// initial hot XMSS account tree (`tree_epoch = 0`).
     ContinuumGenesis {
         label: String,
-        sphincs_pk: SphincsPublicKey,
-        sphincs_sig: SphincsSignature,
+        cold_pk: SlhPublicKey,
+        initial_root: XmssAccountRoot,
+        cold_sig: SlhSignature,
     },
-    /// Private state transition proven by True-ZK F_{p^2} DEEP-FRI STARK (zero curves/setup).
-    StarkPrivateTransition {
-        memo: String,
-        proof: StarkProof,
-    },
-    /// Relativistic speed-of-light anti-frontrunning commitment (`|dt| < d / c`).
-    RelativisticIntent {
-        memo: String,
-        transcript: RelativisticCommitTranscript,
-    },
-    /// Unclonable Quantum Money transfer verified blindly inside BGW IT-MPC over OTP.
-    QuantumMoneyTransfer {
-        memo: String,
-        receipt: QuantumRedemptionReceipt,
-    },
-    /// Permanently anchors ONLY a blind 512-bit SHA3-512 content digest + 256-bit context tag!
+    /// Anchors ONLY a blind 512-bit SHA3-512 content digest + 256-bit context tag.
     CausalSeal {
         content_hash: Hash512,
         context_tag: Hash256,
     },
-    /// Scalable 100k-user Post-Quantum Note Mint (for authorized pool/genesis issuance).
+    /// Controlled Post-Quantum Note Mint (ONLY valid for manifest's `mint_authority` within cap).
     NoteMint {
-        output: NoteCommitment,
+        output: NoteOutput,
     },
-    /// Scalable 100k-user Post-Quantum Note Transfer (Nullifier + conservation verified on-lattice!).
-    /// Spends an existing committed note via its unique `nullifier` (opened by `input_salt`),
-    /// producing conserved output notes (`sum(outputs) == input_value`) — zero double-spend!
+    /// Transparent Post-Quantum Note Transfer keyed by unique `note_id = H(cell_id, output_index)`.
     NoteTransfer {
-        input_commitment: Hash512,
+        input_note_id: Hash512,
         input_value: u64,
         input_salt: [u8; 32],
-        nullifier: Hash512,
-        outputs: Vec<NoteCommitment>,
+        outputs: Vec<NoteOutput>,
     },
-    /// Cold SPHINCS+ root recovery rotating an orphaned ratchet to a fresh WOTS+ key.
+    /// Planned hot XMSS tree rotation signed by one of the last 8 reserved leaves of current tree.
+    TreeRollover {
+        new_root: XmssAccountRoot,
+    },
+    /// Emergency recovery signed by cold FIPS 205 `SLH-DSA-SHAKE-128f` root + leaf 0 of `new_root`.
     ColdRootRecovery {
-        sphincs_sig: SphincsSignature,
+        new_root: XmssAccountRoot,
+        cold_sig: SlhSignature,
     },
 }
 
+fn append_xmss_root(out: &mut Vec<u8>, r: &XmssAccountRoot) {
+    out.extend_from_slice(&r.pk_seed);
+    out.extend_from_slice(&r.root);
+    out.push(r.height);
+}
+
 impl CausalPayload {
-    pub fn digest(&self) -> Hash512 {
+    /// Canonical serialization of EVERY single byte of this payload variant.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
         match self {
             CausalPayload::ContinuumGenesis {
-                label, sphincs_pk, ..
-            } => Hash512::domain(
-                b"VC-PAYLOAD-GENESIS",
-                &[label.as_bytes(), &sphincs_pk.pk_seed, &sphincs_pk.root.0],
-            ),
-            CausalPayload::StarkPrivateTransition { memo, proof } => Hash512::domain(
-                b"VC-PAYLOAD-STARK",
-                &[
-                    memo.as_bytes(),
-                    &proof.public_inputs.total_supply.to_le_bytes(),
-                    &proof.public_inputs.init_acc.to_le_bytes(),
-                    &proof.public_inputs.final_acc.to_le_bytes(),
-                    &proof.trace_root.0,
-                    &proof.comp_root.0,
-                    &proof.fri_final_constant.to_le_bytes(),
-                ],
-            ),
-            CausalPayload::RelativisticIntent { memo, transcript } => Hash512::domain(
-                b"VC-PAYLOAD-RELATIVISTIC",
-                &[memo.as_bytes(), &transcript.digest().0],
-            ),
-            CausalPayload::QuantumMoneyTransfer { memo, receipt } => Hash512::domain(
-                b"VC-PAYLOAD-QMONEY",
-                &[
-                    memo.as_bytes(),
-                    &receipt.burned_serial.0,
-                    &receipt.fresh_serial.0,
-                    &receipt.denomination.to_le_bytes(),
-                ],
-            ),
+                label,
+                cold_pk,
+                initial_root,
+                cold_sig,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&(label.len() as u32).to_le_bytes());
+                out.extend_from_slice(label.as_bytes());
+                out.extend_from_slice(&cold_pk.to_bytes());
+                append_xmss_root(&mut out, initial_root);
+                out.extend_from_slice(&(cold_sig.0.len() as u32).to_le_bytes());
+                out.extend_from_slice(&cold_sig.0);
+            }
             CausalPayload::CausalSeal {
                 content_hash,
                 context_tag,
-            } => Hash512::domain(
-                b"VC-PAYLOAD-BLIND-SEAL",
-                &[&content_hash.0, &context_tag.0],
-            ),
-            CausalPayload::NoteMint { output } => Hash512::domain(
-                b"VC-PAYLOAD-NOTE-MINT",
-                &[&output.commitment.0, &output.public_value.to_le_bytes()],
-            ),
+            } => {
+                out.push(5);
+                out.extend_from_slice(&content_hash.0);
+                out.extend_from_slice(&context_tag.0);
+            }
+            CausalPayload::ColdRootRecovery { new_root, cold_sig } => {
+                out.push(6);
+                append_xmss_root(&mut out, new_root);
+                out.extend_from_slice(&(cold_sig.0.len() as u32).to_le_bytes());
+                out.extend_from_slice(&cold_sig.0);
+            }
+            CausalPayload::NoteMint { output } => {
+                out.push(7);
+                out.extend_from_slice(&output.commitment.0);
+                out.extend_from_slice(&output.public_value.to_le_bytes());
+            }
             CausalPayload::NoteTransfer {
-                input_commitment,
+                input_note_id,
                 input_value,
                 input_salt,
-                nullifier,
                 outputs,
             } => {
-                let mut out_bytes = Vec::with_capacity(outputs.len() * 72);
+                out.push(8);
+                out.extend_from_slice(&input_note_id.0);
+                out.extend_from_slice(&input_value.to_le_bytes());
+                out.extend_from_slice(input_salt);
+                out.extend_from_slice(&(outputs.len() as u32).to_le_bytes());
                 for o in outputs {
-                    out_bytes.extend_from_slice(&o.commitment.0);
-                    out_bytes.extend_from_slice(&o.public_value.to_le_bytes());
+                    out.extend_from_slice(&o.commitment.0);
+                    out.extend_from_slice(&o.public_value.to_le_bytes());
                 }
-                Hash512::domain(
-                    b"VC-PAYLOAD-NOTE-XFER",
-                    &[
-                        &input_commitment.0,
-                        &input_value.to_le_bytes(),
-                        input_salt,
-                        &nullifier.0,
-                        &out_bytes,
-                    ],
-                )
             }
-            CausalPayload::ColdRootRecovery { .. } => {
-                Hash512::domain(b"VC-PAYLOAD-RECOVERY", &[b"cold-override"])
+            CausalPayload::TreeRollover { new_root } => {
+                out.push(9);
+                append_xmss_root(&mut out, new_root);
             }
         }
+        out
+    }
+
+    pub fn digest(&self) -> Hash512 {
+        Hash512::domain(b"VC-PAYLOAD-CANONICAL-V5", &[&self.canonical_bytes()])
     }
 
     pub fn kind_name(&self) -> &'static str {
         match self {
-            CausalPayload::ContinuumGenesis { .. } => "ContinuumGenesis(SPHINCS+)",
-            CausalPayload::StarkPrivateTransition { .. } => "StarkPrivateTransition(F_p2-ZK)",
-            CausalPayload::RelativisticIntent { .. } => "RelativisticIntent(|dt|<d/c)",
-            CausalPayload::QuantumMoneyTransfer { .. } => "QuantumMoneyTransfer(QMoney+BGW)",
+            CausalPayload::ContinuumGenesis { .. } => "ContinuumGenesis(FIPS205)",
             CausalPayload::CausalSeal { .. } => "BlindSeal(SHA3-512)",
-            CausalPayload::NoteMint { .. } => "NoteMint(SHA3-512)",
-            CausalPayload::NoteTransfer { .. } => "NoteTransfer(Nullifier)",
-            CausalPayload::ColdRootRecovery { .. } => "ColdRootRecovery(SPHINCS+)",
+            CausalPayload::NoteMint { .. } => "NoteMint(Authorized)",
+            CausalPayload::NoteTransfer { .. } => "NoteTransfer(NoteID)",
+            CausalPayload::TreeRollover { .. } => "TreeRollover(XMSS)",
+            CausalPayload::ColdRootRecovery { .. } => "ColdRootRecovery(FIPS205)",
         }
     }
 }
 
-/// Counts leading zero bits in a 32-byte digest.
 fn leading_zero_bits(bytes: &[u8; 32]) -> u32 {
     let mut zeros = 0u32;
     for &b in bytes {
@@ -192,16 +237,14 @@ fn leading_zero_bits(bytes: &[u8; 32]) -> u32 {
     zeros
 }
 
-/// Evaluates the client-side anti-spam SHAKE256 stamp for `(cell_id, spam_nonce)`.
 pub fn antispam_hash(cell_id: &Hash512, spam_nonce: u64) -> [u8; 32] {
     let mut s = Sponge::shake256();
-    s.absorb(b"VC-ANTISPAM-V4");
+    s.absorb(b"VC-ANTISPAM-V5");
     s.absorb(&cell_id.0);
     s.absorb(&spam_nonce.to_le_bytes());
     s.squeeze_array::<32>()
 }
 
-/// Verifies that `(cell_id, spam_nonce)` satisfies at least `min_bits` leading zero bits.
 pub fn verify_antispam(cell_id: &Hash512, spam_nonce: u64, min_bits: u32) -> bool {
     if min_bits == 0 {
         return true;
@@ -209,7 +252,6 @@ pub fn verify_antispam(cell_id: &Hash512, spam_nonce: u64, min_bits: u32) -> boo
     leading_zero_bits(&antispam_hash(cell_id, spam_nonce)) >= min_bits
 }
 
-/// Finds a gasless client-side anti-spam nonce satisfying `min_bits` (~0.4 ms for 12 bits).
 pub fn solve_antispam(cell_id: &Hash512, min_bits: u32) -> u64 {
     let mut nonce = 0u64;
     while !verify_antispam(cell_id, nonce, min_bits) {
@@ -218,103 +260,248 @@ pub fn solve_antispam(cell_id: &Hash512, min_bits: u32) -> u64 {
     nonce
 }
 
-/// A single Causal Cell in Vibecoded Chain's 4D Minkowski Causal Lattice.
+/// A single Causal Cell in Vibecoded Chain v0.5 (XMSS Account Tree signature, zero `next_wots_pk`).
 #[derive(Clone, Debug)]
 pub struct CausalCell {
+    pub network_id: Hash256,
     pub cell_id: Hash512,
     pub past_cone: Vec<Hash512>,
-    pub origin: SpacetimeCoord,
     pub continuum_id: Hash512,
     pub epoch: u64,
-    pub wots_pk: WotsPublicKey,
-    pub next_wots_pk: WotsPublicKey,
+    pub tree_epoch: u64,
     pub payload: CausalPayload,
-    pub ratchet_sig: WotsSignature,
-    /// Gasless client-side SHAKE256 anti-spam stamp (NOT PoW mining — zero block rewards!).
+    pub account_sig: XmssAccountSig,
     pub spam_nonce: u64,
 }
 
 impl CausalCell {
+    /// Computes the canonical 256-bit signing digest covering EVERY byte of the cell except
+    /// `account_sig.wots_sig`, `account_sig.auth_path`, and `spam_nonce`.
     pub fn compute_signing_digest(
+        network_id: &Hash256,
         past_cone: &[Hash512],
-        origin: &SpacetimeCoord,
         continuum_id: &Hash512,
         epoch: u64,
-        wots_pk: &WotsPublicKey,
-        next_wots_pk: &WotsPublicKey,
+        tree_epoch: u64,
+        leaf_idx: u32,
         payload_digest: &Hash512,
     ) -> Hash256 {
-        let mut parent_bytes = Vec::with_capacity(past_cone.len() * 64);
+        let mut parent_bytes = Vec::with_capacity(4 + past_cone.len() * 64);
+        parent_bytes.extend_from_slice(&(past_cone.len() as u32).to_le_bytes());
         for p in past_cone {
             parent_bytes.extend_from_slice(&p.0);
         }
         Hash256::domain(
-            b"VC-CAUSAL-CELL-SIGN",
+            b"VC-CAUSAL-CELL-SIGN-V5",
             &[
+                &network_id.0,
                 &parent_bytes,
-                &origin.to_bytes(),
                 &continuum_id.0,
                 &epoch.to_le_bytes(),
-                &wots_pk.pk_seed,
-                &wots_pk.root.0,
-                &next_wots_pk.pk_seed,
-                &next_wots_pk.root.0,
+                &tree_epoch.to_le_bytes(),
+                &leaf_idx.to_le_bytes(),
                 &payload_digest.0,
             ],
         )
     }
 
-    pub fn compute_cell_id(signing_digest: &Hash256, ratchet_sig: &WotsSignature) -> Hash512 {
+    /// Computes canonical 512-bit `cell_id` binding `signing_digest` AND full `account_sig`.
+    /// Covers 100% of every byte of the cell except `spam_nonce`.
+    pub fn compute_cell_id(signing_digest: &Hash256, account_sig: &XmssAccountSig) -> Hash512 {
         Hash512::domain(
-            b"VC-CAUSAL-CELL-ID",
-            &[&signing_digest.0, &ratchet_sig.to_bytes()],
+            b"VC-CAUSAL-CELL-ID-V5",
+            &[&signing_digest.0, &account_sig.canonical_bytes()],
         )
     }
 
     pub fn signing_digest(&self) -> Hash256 {
         Self::compute_signing_digest(
+            &self.network_id,
             &self.past_cone,
-            &self.origin,
             &self.continuum_id,
             self.epoch,
-            &self.wots_pk,
-            &self.next_wots_pk,
+            self.tree_epoch,
+            self.account_sig.leaf_idx,
             &self.payload.digest(),
         )
     }
 
-    /// Attaches a valid gasless SHAKE256 anti-spam stamp for `min_bits`.
     pub fn stamp_antispam(&mut self, min_bits: u32) {
         self.spam_nonce = solve_antispam(&self.cell_id, min_bits);
     }
 
+    /// Canonical cold-root authorization message binding `network_id`, `continuum_id`, `epoch`,
+    /// `tree_epoch`, and the full target `XmssAccountRoot`.
     pub fn cold_root_message(
+        network_id: &Hash256,
         continuum_id: &Hash512,
         epoch: u64,
-        initial_wots_pk: &WotsPublicKey,
+        target_tree_epoch: u64,
+        target_root: &XmssAccountRoot,
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"VC-COLD-ROOT-AUTH");
+        out.extend_from_slice(b"VC-COLD-ROOT-AUTH-V5");
+        out.extend_from_slice(&network_id.0);
         out.extend_from_slice(&continuum_id.0);
         out.extend_from_slice(&epoch.to_le_bytes());
-        out.extend_from_slice(&initial_wots_pk.pk_seed);
-        out.extend_from_slice(&initial_wots_pk.root.0);
+        out.extend_from_slice(&target_tree_epoch.to_le_bytes());
+        append_xmss_root(&mut out, target_root);
         out
     }
 }
 
-/// Sector attestation witnessing a Causal Cell during Two-Phase Leaderless Hash-Quorum Collapse.
-#[derive(Clone, Debug)]
-pub struct SectorAttestation {
-    pub sector_id: u16,
-    pub cell_id: Hash512,
-    pub attested_at: SpacetimeCoord,
-    pub sphincs_sig: SphincsSignature,
+/// Personal Validator Batch Header (v0.5 Milestone 5).
+///
+/// Specification:
+/// - Each validator signs its OWN personal batch of `1..=64` validated, lock-held cells:
+///   `(network_id, validator_set_version, validator_id, batch_seq, merkle_root, count,
+///     attested_unix_ms, info_note_state_root)`.
+/// - Single-cell batch (`count = 1`, `merkle_siblings = []`) replaces per-cell `SectorAttestation`
+///   with one unified format.
+/// - A cell is final once included in signed batches of `>= quorum_threshold` distinct validators.
+/// - `info_note_state_root` is strictly informational (comparable only across identical frontiers).
+pub const MAX_BATCH_CELLS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatorBatchHeader {
+    pub network_id: Hash256,
+    pub validator_set_version: u32,
+    pub validator_id: u16,
+    pub batch_seq: u64,
+    pub merkle_root: Hash256,
+    pub count: u32,
+    /// Informational UNIX millisecond reception timestamp signed by validator.
+    pub attested_unix_ms: u64,
+    /// Informational incremental `note_state_root` snapshot at batch signing time.
+    pub info_note_state_root: Hash256,
 }
 
-/// Persistent Irreversible Finality Proof: `>= quorum_threshold` distinct valid SPHINCS+ attestations!
-#[derive(Clone, Debug)]
+impl ValidatorBatchHeader {
+    pub fn signing_message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(144);
+        msg.extend_from_slice(b"VC-PERSONAL-BATCH-V5");
+        msg.extend_from_slice(&self.network_id.0);
+        msg.extend_from_slice(&self.validator_set_version.to_le_bytes());
+        msg.extend_from_slice(&self.validator_id.to_le_bytes());
+        msg.extend_from_slice(&self.batch_seq.to_le_bytes());
+        msg.extend_from_slice(&self.merkle_root.0);
+        msg.extend_from_slice(&self.count.to_le_bytes());
+        msg.extend_from_slice(&self.attested_unix_ms.to_le_bytes());
+        msg.extend_from_slice(&self.info_note_state_root.0);
+        msg
+    }
+}
+
+/// One FIPS 205 `SLH-DSA-SHAKE-128f` signature covering a validator's entire personal batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatorBatchSig {
+    pub header: ValidatorBatchHeader,
+    pub slh_sig: SlhSignature,
+}
+
+#[inline]
+pub fn batch_leaf_hash(cell_id: &Hash512) -> Hash256 {
+    Hash256::domain(b"VC-BATCH-LEAF-V5", &[&cell_id.0])
+}
+
+#[inline]
+fn batch_empty_leaf_hash() -> Hash256 {
+    Hash256::domain(b"VC-BATCH-EMPTY-V5", &[])
+}
+
+#[inline]
+fn batch_node_hash(left: &Hash256, right: &Hash256) -> Hash256 {
+    Hash256::domain(b"VC-BATCH-NODE-V5", &[&left.0, &right.0])
+}
+
+/// Required Merkle depth for a personal batch of `count` cells (`0` when `count == 1`).
+pub fn batch_merkle_depth(count: u32) -> usize {
+    if count <= 1 {
+        0
+    } else {
+        (count.next_power_of_two().trailing_zeros()) as usize
+    }
+}
+
+/// Builds a deterministic personal batch Merkle tree over `1..=64` cell IDs.
+/// Returns `(merkle_root, per_leaf_sibling_paths)`.
+pub fn build_personal_batch_merkle(cell_ids: &[Hash512]) -> (Hash256, Vec<Vec<Hash256>>) {
+    assert!(!cell_ids.is_empty() && cell_ids.len() <= MAX_BATCH_CELLS);
+    let count = cell_ids.len();
+    if count == 1 {
+        return (batch_leaf_hash(&cell_ids[0]), vec![Vec::new()]);
+    }
+    let m = count.next_power_of_two();
+    let depth = m.trailing_zeros() as usize;
+    let empty = batch_empty_leaf_hash();
+    let mut nodes = vec![Hash256::ZERO; 2 * m];
+    for i in 0..m {
+        nodes[m + i] = if i < count {
+            batch_leaf_hash(&cell_ids[i])
+        } else {
+            empty
+        };
+    }
+    for i in (1..m).rev() {
+        nodes[i] = batch_node_hash(&nodes[2 * i], &nodes[2 * i + 1]);
+    }
+    let mut paths = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut sibs = Vec::with_capacity(depth);
+        let mut pos = m + idx;
+        for _ in 0..depth {
+            sibs.push(nodes[pos ^ 1]);
+            pos >>= 1;
+        }
+        paths.push(sibs);
+    }
+    (nodes[1], paths)
+}
+
+/// Unified validator attestation proof: proves `cell_id` belongs to a validator's signed personal batch!
+/// For single-cell batches (`count == 1`), `leaf_index = 0` and `merkle_siblings` is empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchInclusionProof {
+    pub cell_id: Hash512,
+    pub leaf_index: u32,
+    pub merkle_siblings: Vec<Hash256>,
+    pub batch: ValidatorBatchSig,
+}
+
+impl BatchInclusionProof {
+    pub fn sector_id(&self) -> u16 {
+        self.batch.header.validator_id
+    }
+
+    /// Verifies that `(cell_id, leaf_index, merkle_siblings)` hashes to `batch.header.merkle_root`.
+    pub fn verify_merkle_inclusion(&self) -> bool {
+        let count = self.batch.header.count;
+        if count == 0 || (count as usize) > MAX_BATCH_CELLS || self.leaf_index >= count {
+            return false;
+        }
+        if self.merkle_siblings.len() != batch_merkle_depth(count) {
+            return false;
+        }
+        let mut cur = batch_leaf_hash(&self.cell_id);
+        let mut idx = self.leaf_index;
+        for sib in &self.merkle_siblings {
+            cur = if (idx & 1) == 0 {
+                batch_node_hash(&cur, sib)
+            } else {
+                batch_node_hash(sib, &cur)
+            };
+            idx >>= 1;
+        }
+        cur == self.batch.header.merkle_root
+    }
+}
+
+/// Type alias preserving clean naming for single-format unified attestations.
+pub type SectorAttestation = BatchInclusionProof;
+
+/// Persistent Finality Proof: `>= quorum_threshold` distinct valid personal batch inclusion proofs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuorumCert {
     pub cell_id: Hash512,
-    pub attestations: Vec<SectorAttestation>,
+    pub attestations: Vec<BatchInclusionProof>,
 }

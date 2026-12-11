@@ -34,6 +34,39 @@ pub fn fill_os_entropy(dest: &mut [u8]) {
     fill_raw_os_entropy(dest).expect("FATAL: OS CSPRNG (/dev/urandom) unavailable — failing closed");
 }
 
+/// Pluggable entropy source for MPC secret sharing, blinding, and key generation.
+///
+/// - [`OsEntropy`] reads directly from fail-closed `/dev/urandom` (computational OS CSPRNG on
+///   commodity PCs; zero user-space PRG stretching).
+/// - Hardware QRNG / DI-QKD devices can implement this trait directly for information-theoretic
+///   randomness.
+/// - [`ShakeRng`] implements this trait for deterministic tests and reproducible labs.
+pub trait EntropySource {
+    fn fill_bytes(&mut self, dest: &mut [u8]);
+
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+}
+
+/// Direct fail-closed OS entropy source (`/dev/urandom`, no user-space DRBG bottleneck).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsEntropy;
+
+impl EntropySource for OsEntropy {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fill_os_entropy(dest);
+    }
+}
+
+impl EntropySource for ShakeRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        ShakeRng::fill_bytes(self, dest);
+    }
+}
+
 /// Sponge-based cryptographic DRBG (SHAKE256-backed) for Minicrypt / simulations / blinding.
 /// DO NOT use this to stretch One-Time Pads — use `fill_raw_os_entropy` for `.vcpad` files!
 #[derive(Clone)]

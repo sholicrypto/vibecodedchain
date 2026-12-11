@@ -2,7 +2,7 @@
 //!
 //! Solves the historical weakness of Wiesner Quantum Money (trusted central bank):
 //! - When a `QuantumNote` is minted, its secret qubit bits `bits[0..64]` are IMMEDIATELY
-//!   Shamir-shared across an `n = 5, t = 2` BGW IT-MPC quorum over Shannon-perfect OTP links,
+//!   Shamir-shared across an `n = 5, t = 2` BGW IT-MPC quorum over single-use OTP links,
 //!   and the plaintext secret record is wiped from memory!
 //! - To verify and redeem/transfer a presented `QuantumNote`:
 //!     1) Quorum verifies serial is active (never double-redeemed).

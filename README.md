@@ -1,106 +1,117 @@
 # Vibecoded Chain
 
-> **Early WIP (`v0.4`, experimental & unaudited) — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software)**
+> **Early WIP (`v0.5`, experimental & unaudited) — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software)**
 >
 > **Disclaimer:** **No token exists and none has been created — this is just code on GitHub.**
 
-### Why This Exists (In Plain English)
+### What This Is (In Plain English)
 
-In legacy blockchains, a thief looks for a lockpick to break a mathematical lock (elliptic curves, RSA, browser wallets). Here, **there is nothing to steal and nothing to decrypt** — old signing keys have already self-destructed, any compromised node below quorum holds a useless random shard (**0 bits**), and secret peer channels carry pure random noise.
+**Vibecoded Chain** is an experimental, from-scratch post-quantum hash ledger and multi-party custody vault built in pure Rust with **zero external crates**.
 
-Instead of ERC-20 tokens stored inside a Solidity table behind an elliptic-curve lock, **Vibecoded Chain uses Post-Quantum Notes** — independent `SHA3-512` bearer "bills" verified directly in the core: when spent, a note's unique nullifier is crossed out forever and a fresh note is issued to the recipient, with zero Solidity and zero elliptic curves.
+Instead of ERC-20 balances inside a Solidity smart contract behind elliptic-curve keys and a browser wallet, the core ledger uses **Transparent Post-Quantum Hash Notes** — independent `SHA3-512` bearer entries keyed by unique `note_id = SHA3-512(cell_id || index)` under a fixed validator manifest, with no Solidity, no EVM, no browser UI, no HTTP server, and no elliptic curves.
 
-- **Zero external libraries:** 100% pure Rust standard library — zero supply-chain dependencies.
-- **No legacy crypto or browser surface:** zero elliptic curves, RSA, lattices, TLS, HTTP, browser wallets, seed phrases, or gas fees.
-- **Self-destructing one-time keys:** every signing key burns after a single action — stealing an old key gives an attacker nothing.
-- **Shattered secrets (0 bits below quorum):** sensitive secrets are split across independent nodes over single-use One-Time Pads — compromising nodes below quorum yields strictly **0 bits** even to infinite compute.
-
----
-
-## Core Architectural Postulates
-
-1. **Zero-Algebra Public Verifiability (Pure Minicrypt)**
-   Public integrity relies exclusively on unstructured sponge hashing (`Keccak-f[1600]` / `SHA3-512` / `SHAKE256`, verified against NIST FIPS 202 vectors): move-only one-time `WOTS+` hash-ratchet signatures rotated per causal transition, stateless `SPHINCS+` roots, and a from-scratch blinded `F_{p^2}` DEEP-FRI ZK-STARK backed strictly by `SHAKE256` Merkle commitments.
-2. **Information-Theoretic Secrecy & Non-Clonability**
-   Secret traffic travels over a physically isolated dark wire plane using fixed 256-byte headerless packets protected by raw OS-entropy One-Time Pads (`.vcpad`) and single-use Carter-Wegman universal MACs over `F_{2^127 - 1}` with **MAC-before-burn** verification (forged packets burn `0` bytes). Quantum primitives (DI-QKD CHSH Bell verification and Wiesner unclonable notes) live behind a hardware trait (`QuantumBellSource`) and an explicitly quarantined physics simulator (`lab`).
-3. **Spacetime & Multi-Party Unconditionality**
-   Private custody runs on `(t, n)` Shamir / BGW Information-Theoretic MPC over OTP links (`0` bits leaked to any `<= t` coalition regardless of adversary compute), upgraded with Byzantine liar detection during reconstruction and proactive share refreshing.
-4. **Minimal Attack Surface**
-   Zero third-party Cargo crates (`Cargo.toml` contains only workspace crates), zero embedded HTTP servers, zero browser/JS UIs, and zero static `SPHINCS+` secret keys on hot disk (cold roots are Shamir-shattered into IT-MPC shares and wiped immediately after Continuum genesis).
+- **Zero external libraries:** 100% pure Rust standard library — zero third-party Cargo crates.
+- **No cryptography based on algebraic hardness assumptions:** zero elliptic curves, RSA, lattices, pairings, or TLS. Public verification relies strictly on unstructured sponge hashing (NIST FIPS 202 `SHA3`/`SHAKE256` and NIST FIPS 205 `SLH-DSA-SHAKE-128f` / `XMSS`). Finite-field arithmetic is used only for information-theoretic primitives (Shamir/BGW secret sharing, RFC 8439 Poly1305, and the standalone lab STARK), never for computational hardness assumptions.
+- **One-time XMSS account leaves + MPC-shattered cold roots:** every account transaction consumes a strictly monotonic one-time WOTS+ leaf from an `h = 10` XMSS tree (1,024 leaves; last 8 reserved for planned `TreeRollover`). The cold `SLH-DSA` recovery key is Shamir-split across 5 Dark-Plane nodes and wiped from hot disk after genesis.
+- **WAL-backed leaderless personal batches:** each validator persists locks to `consensus.vcwal` (`fsync`) strictly before signing, seals its own `1..=64`-cell personal batch with a single FIPS 205 `SLH-DSA-SHAKE-128f` signature, and verifies finality from `q` distinct validators (`2q > n`).
 
 ---
 
-## Two-Plane Architecture
+## Architecture (`v0.5`)
 
-| Plane | Purpose | Wire & Consensus Mechanics |
+| Layer | Purpose | Implemented Mechanics |
 |---|---|---|
-| **Plane 1 — Public Minicrypt P2P Mesh** *(0 bytes OTP)* | Blind `SHA3-512` sealing (`BlindSeal`, no filenames/plaintext), post-quantum **Note Commitments & Nullifiers** (`NoteMint`/`NoteTransfer`), and **True-ZK `F_{p^2}` STARK** transitions | Self-authenticating binary TCP, single-entry autonomous P2P gossip, **Leaderless Two-Phase 4/5 `QuorumCert` Finality** with `(continuum_id, epoch)` & `nullifier` equivocation locks, gasless 12-bit `SHAKE256` anti-spam stamp, trustless `QuorumCert` catch-up sync |
-| **Plane 2 — Dark 256B OTP Plane** | 5-node IT-MPC secret custody, cold `SPHINCS+` root sharding, encrypted dead-drops | Fixed 256-byte headerless buckets (no plaintext magic/size fingerprint), direction-tagged `.vcpad` files from fail-closed OS CSPRNG, MAC-before-burn (circuit-breaker after 8 probes), strict per-party share isolation |
-| **Quarantined `lab`** | Executable physics simulation & hardware adapter verification | 2-qubit density-matrix DI-QKD (CHSH Bell gate + ABGMPS Holevo bound + Cascade EC + Toeplitz PA), Wiesner Quantum Money + Bužek-Hillery 1→2 cloner, Relativistic commitments (`|dt| < d/c`) |
+| **Plane 1 — Public Minicrypt P2P Mesh** *(0 OTP bytes)* | Transparent Post-Quantum Hash Notes (`NoteMint` with manifest supply cap, `NoteTransfer` by unique `note_id`), blind `SHA3-512` seals (`CausalSeal`), `TreeRollover`, `ColdRootRecovery` | Pure-binary bounded TCP codec, shared `NetworkManifest` (`network_id = SHA3-256(manifest)`, `2q > n`), persistent `0o600` FIPS 205 validator keys with `fsync` signature counter, write-ahead log (`consensus.vcwal`) + append-only `lattice.vclog`, unified personal `BatchInclusionProof` finality (`1..=64` cells per signature), incremental order-independent `NoteMerkleTrie`, gasless `SHAKE256` anti-spam stamp (heavier for `ContinuumGenesis`), bounded worker pools (`200 ms` first-byte timeout, per-IP limits) |
+| **Plane 2 — Dark 256B OTP Channel** | 5-node Byzantine-checked IT-MPC secret custody, durable cold-root recovery shares (`mpc_shares.vcdb`, `0o600`) | Fixed 256-byte frames with **no plaintext header fields** (`[240B OTP ciphertext || 16B RFC 8439 Poly1305]`, `r == 0` slot skip), MAC-before-burn verification, sender `fsync`-before-send with exact-byte retries (100 offline retries consume 1 slot), receiver dedup cache + 32-slot forward resync window + exponential backoff, pluggable `EntropySource` trait (`OsEntropy` `/dev/urandom` on commodity PCs; hardware QRNG/QKD ready) |
+| **Quarantined `lab`** *(decoupled from consensus)* | Standalone cryptographic & physics simulation workbench | Blinded `F_{p^2}` DEEP-FRI STARK (`64` FRI queries -> `2^-128` provable Johnson-bound query error at `rho = 1/16`, per-leaf 16B Merkle salts), 2-qubit density-matrix DI-QKD simulator (`QuantumBellSource` trait), software Wiesner Quantum Money + Bužek-Hillery cloner, Relativistic commitment simulator (`|dt| < d/c`) |
+
+---
+
+## Cryptographic Specification Notes
+
+- **NIST FIPS 205 (`SLH-DSA-SHAKE-128f`):** Validator and cold-recovery keys implement exact FIPS 205 `SLH-DSA-SHAKE-128f` (NIST Security Category 1: `16`-byte internal tree hashes, `32`-byte public keys, `17,088`-byte signatures, `2^64` signature capacity), verified bit-for-bit against official NIST ACVP KeyGen and deterministic internal SigGen/SigVer KAT vectors. Ledger IDs, note IDs, and transcripts use 256/512-bit FIPS 202 `SHA3`/`SHAKE256`; those wider digest sizes do not apply to `SLH-DSA-SHAKE-128f`'s internal 16-byte tree nodes.
+- **Account XMSS Trees (`h = 10`):** Accounts reuse the exact FIPS 205 WOTS+ and XMSS primitives with disk-cached public tree nodes (`.xmsscache`), pre-sign `fsync` of the monotonic leaf counter, and `pending_cell.vcbin` exact-byte retries paired with `DryRunReq`.
+- **RFC 8439 Poly1305:** Constant-time 26-bit limb implementation (zero lookup tables, zero secret-dependent branches), verified against RFC 8439 Section 2.5.2 and Appendix A.3 vectors, authenticating fixed-length `seq_le || ciphertext` (248 bytes).
 
 ---
 
 ## Workspace Crates (`0` external crates)
 
-- `crates/lc-minicrypt` — `Keccak-f[1600]` (`SHA3-256`, `SHA3-512`, `SHAKE256`), fail-closed OS entropy, Goldilocks `Fp` & quadratic extension `Fp2 = Fp[u]/(u^2 - 7)` + radix-2 NTT, `SHAKE256` Merkle trees, affine move-only `WOTS+`, stateless `SPHINCS+` (canonical parameter allowlist), blinded `F_{p^2}` DEEP-FRI ZK-STARK.
-- `crates/lc-quantum` — 1-qubit pure-state & 2-qubit density-matrix engine, `QuantumBellSource` trait, DI-QKD CHSH pipeline, MAC-before-burn `OtpTape` + Carter-Wegman MAC over `F_{2^127 - 1}`, non-`Clone` Wiesner `QuantumNote` + Bužek-Hillery cloner.
-- `crates/lc-spacetime` — BGW IT-MPC over OTP mesh, Byzantine liar-detecting reconstruction, proactive share refresh, relativistic spacetime geometry & commitments, bank-less `DecentralizedQuantumVault`.
-- `crates/lc-lattice` — 4D causal cell model, `HashRatchetContinuum` (hot-disk cold-root stripping), `NoteCommitment` + `Nullifier` state, leaderless two-phase `QuorumCert` consensus.
-- `crates/lc-wire` — Bounded pure-binary codec, `.vcpad`/`.vckey`/`.vclog` persistence, autonomous two-plane P2P TCP gossip daemon & catch-up sync.
-- `crates/lc-cli` — `vibecoded-chain` binary: 5-node local P2P console, standalone `node`/`ping`/`pad forge`, quarantined `lab`, 12-attack `redteam` suite, and `bench`.
+- `crates/lc-minicrypt` — `Keccak-f[1600]` (`SHA3-256`, `SHA3-512`, `SHAKE256`, FIPS 202 KATs), `EntropySource` trait + fail-closed `OsEntropy` (`/dev/urandom`) + `ShakeRng`, Goldilocks `Fp` / `Fp2` + radix-2 NTT, `SHAKE256` Merkle trees, exact NIST FIPS 205 `SLH-DSA-SHAKE-128f` & XMSS account trees, standalone lab blinded `F_{p^2}` DEEP-FRI STARK.
+- `crates/lc-quantum` — Constant-time RFC 8439 Poly1305, single-use `OtpTape`, software quantum-state simulator, `QuantumBellSource` trait, DI-QKD & Wiesner Quantum Money lab modules.
+- `crates/lc-spacetime` — BGW / Shamir IT-MPC over `EntropySource` & OTP links, Byzantine liar-detecting reconstruction, proactive share refresh, lab relativistic commitments & decentralized quantum vault simulator.
+- `crates/lc-lattice` — `NetworkManifest` (`2q > n`, supply cap, genesis notes), incremental `NoteMerkleTrie`, canonical `CausalCell` (`note_id`, XMSS account auth, personal `BatchInclusionProof`), leaderless `CausalLattice` state machine.
+- `crates/lc-wire` — Strict canonical binary codec + 2,000-iteration mutation fuzzer, `DiskOtpPad` (headerless 256B Poly1305 + forward resync), `ValidatorSigner` (`0o600` + `fsync` counter), `ConsensusWal`, `LatticeLog`, multi-threaded two-plane TCP daemon, 5-validator WAL chaos simulator.
+- `crates/lc-cli` — `vibecoded-chain` binary (`shell`, `keygen`, `pad forge`, `node`, `ping`, `lab`, `redteam`, `bench`, `all`) + real 2-OS-process integration test.
+
+---
+
+## Verification Suite (Implemented & Covered by Tests)
+
+All **41 workspace unit/integration tests** and **12 adversarial regression checks** run in `--release` with zero external crates:
+
+- **Cryptographic KATs:** NIST FIPS 202 (short + 1M-byte long vectors), NIST ACVP FIPS 205 `SLH-DSA-SHAKE-128f` KeyGen + SigGen/SigVer KATs, RFC 8439 Poly1305 Section 2.5.2 & Appendix A.3 vectors.
+- **Consensus & Persistence:** K3 3-simultaneous-restart conflicting-fork safety test, 5-validator in-process WAL chaos simulator (random reordering, packet drops, duplicates, mid-flight restarts, `note_state_root` convergence), heterogeneous multi-cell personal batch quorum & forgery tests, real **2-OS-process** `vibecoded-chain node` finalize/kill/restart + 1-byte corrupt-log fatal-exit test.
+- **Ledger & Account Rules:** Unauthorized mint & supply-cap rejection, `note_id` uniqueness, canonical `cell_id` binding, monotonic XMSS leaf enforcement, rejected-cell recovery, reserved-leaf `TreeRollover`, post-reboot Dark-Plane `ColdRootRecovery`.
+- **Networking & Dark Plane:** `pool_size + 1` silent-TCP connection non-blocking test, 100-offline-retry Dark Plane test (burns strictly 1 OTP slot), junk-probe backoff & dropped-frame forward-window resync test, 2,000-iteration deterministic codec mutation fuzzer.
 
 ---
 
 ## Quick Start
 
 ```bash
-# Build & run all 22 unit and live multi-node P2P integration tests
+# Build & run all 41 unit, chaos-simulator, fuzzer, and 2-process integration tests
 cargo test --workspace --release
 
-# Launch the interactive 5-node two-plane P2P console
+# Launch the interactive 5-node local P2P console
 cargo run --release
 
-# Run the quarantined physics lab, 12-attack Red-Team suite, and benchmarks
+# Run the quarantined lab, 12-check adversarial suite, and benchmarks
 cargo run --release -- all
 ```
 
-### Standalone Two-Plane Node Commands
+### Standalone Multi-Host Validator Commands
 
 ```bash
-# 1. Forge raw OS-entropy directed OTP pads (exchange RX offline via USB/airgap)
-vibecoded-chain pad forge c2s_tx.vcpad c2s_rx.vcpad 256
-vibecoded-chain pad forge s2c_tx.vcpad s2c_rx.vcpad 256
+# 1. Generate a persistent 0o600 FIPS 205 validator keypair
+vibecoded-chain keygen ./node0
 
-# 2. Start a two-plane node (Plane 1 Public P2P :9101, Plane 2 Dark 256B OTP :9201)
-vibecoded-chain node 0.0.0.0:9101 0.0.0.0:9201 ./node-a s2c_tx.vcpad c2s_rx.vcpad 1 <PEER_IP>:9101
+# 2. Forge directed OS-entropy OTP pads (deliver RX pads offline)
+vibecoded-chain pad forge p0_tx.vcpad p0_rx.vcpad 256
 
-# 3. Ping Plane 1 (consumes 0 OTP bytes)
+# 3. Start a manifest-bound validator node (loads manifest.vcman, validator.vcsec, WAL, and log)
+vibecoded-chain node ./manifest.vcman 0 0.0.0.0:9101 0.0.0.0:9201 ./node0 p0_tx.vcpad p0_rx.vcpad
+
+# 4. Probe Plane 1 status (consumes 0 OTP bytes)
 vibecoded-chain ping <IP>:9101
 ```
 
 ---
 
-## Benchmarks (Single-Core Release, Zero External Crates)
+## Benchmarks (Single-Core Release, `v0.5`, Zero External Crates)
 
 | Primitive | Measured Performance |
 |---|---|
-| `SHAKE256` (`Keccak-f[1600]`) | ~160 MB/s |
-| Gasless Anti-Spam Stamp (12-bit `SHAKE256`) | ~0.90 ms |
-| `WOTS+` Ratchet (gen+sign / verify) | ~0.97 ms / 0.59 ms |
-| `SPHINCS+` (`2^16` leaves, sign / verify) | ~58.6 ms / 1.58 ms |
-| Blinded `F_{p^2}` DEEP-FRI ZK-STARK (prove / verify) | ~48.5 ms / 4.43 ms |
-| BGW IT-MPC Multiply (5-node MAC-before-burn OTP) | ~0.025 ms |
+| `SHAKE256` (`Keccak-f[1600]`) | ~133 MB/s |
+| Gasless Anti-Spam Stamp (16-bit `SHAKE256`) | ~42.8 ms |
+| XMSS Account Tree `h = 10` (cache build / sign / verify) | ~409 ms / 0.21 ms / 0.24 ms |
+| NIST FIPS 205 `SLH-DSA-SHAKE-128f` (keygen / sign / verify) | ~3.2 ms / 75.1 ms / 4.46 ms |
+| Lab `F_{p^2}` DEEP-FRI STARK (`64` queries, salted leaves: prove / verify / size) | ~325.5 ms / 12.0 ms / 382 KB |
+| BGW IT-MPC Multiply (5-node MAC-before-burn) | ~0.027 ms |
 
 ---
 
 ## Threat-Model Honesty & Current Limitations
 
-This is an early, experimental, unaudited `v0.4` research prototype — **do not store high-value production funds on it yet**:
-- **No external cryptographic audit or constant-time CPU side-channel hardening** (`dudect` verification pending).
-- **Copy-on-Write / SSD flash retention:** overwriting `.vcpad` bytes with `0x00` does not physically erase NAND flash blocks on APFS/NVMe SSDs; mount hot pads on volatile `tmpfs` / RAM-disk for physical erasure.
-- **Quantum primitives are simulated in software** (`vibecoded-chain lab`) behind a `QuantumBellSource` hardware trait; classical RAM cannot physically enforce quantum no-cloning.
-- **Multi-host consensus config & discovery:** full 5-node `4/5 QuorumCert` P2P gossip runs in the built-in cluster and integration tests; standalone `node` CLI currently initializes a single-sector local quorum and requires manual peer IPs until shared validator manifests and peer discovery are added.
-- **OS CSPRNG:** currently uses fail-closed `/dev/urandom` (Unix/macOS/Linux; Windows `BCryptGenRandom` support pending).
+This is an experimental, unaudited `v0.5` prototype — **do not store real value on it**:
+
+- **Commodity PC randomness vs. information-theoretic secrecy:** On a standard computer, `OsEntropy` and `.vcpad` forging read `/dev/urandom` (a computational OS CSPRNG). True information-theoretic secrecy for OTP channels and Shamir MPC requires plugging a hardware QRNG or DI-QKD device into the `EntropySource` trait and exchanging pads physically.
+- **Hot key & backup custody:** Past burned XMSS leaves are dead and the cold recovery key is Shamir-shattered across Dark-Plane nodes, **but** the active unspent XMSS seed still resides in `operator.vckey` (`0o600`) on disk until spent or rolled over. Restoring `operator.vckey` from a backup risks double-signing a leaf and MUST be followed by `ColdRootRecovery`. Keep `.vcpad` recovery pads on separate media from `operator.vckey` (co-locating them gives an attacker access to both).
+- **Dark Plane metadata (not DPI-invisible):** Dark frames have **no plaintext header fields**, but fixed 256-byte TCP packets on a dedicated port remain identifiable to network observers by packet size and timing.
+- **Transparent notes:** Ledger notes expose `public_value` on-chain (`note_id` prevents overwrites and double-spends, without hiding amounts). The lab STARK's `final_acc` is a 64-bit Goldilocks field demo accumulator, not a private-note commitment.
+- **Fixed validator set & no abort certificate in `v0.5`:** Validator rotation and `QuorumAbortCert` are intentionally deferred beyond `v0.5`. An equivocating wallet that signs two conflicting cells for the same epoch locks only its own continuum.
+- **Hardware & platform caveats:** Overwriting `.vcpad` bytes with zeros does not physically erase NAND flash on Copy-on-Write filesystems / SSDs (use `tmpfs` / RAM-disk for hot pads); `/dev/urandom` targets Unix/macOS/Linux; constant-time CPU side-channel testing (`dudect`) and formal external cryptographic audit have not been performed.
+- **Quantum & relativistic modules are software labs:** `vibecoded-chain lab` simulates quantum states and relativistic light cones in software and is completely decoupled from ledger consensus.
 
 ---
 

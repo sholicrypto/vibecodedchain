@@ -5,3 +5,6 @@
 pub mod codec;
 pub mod p2p;
 pub mod store;
+
+#[cfg(test)]
+mod chaos;

@@ -8,7 +8,7 @@
 //! NOTE: No elliptic curves, no pairings, no discrete-log assumptions — F_p is used
 //! purely for information-theoretic error-correcting codes (Reed-Solomon / Shamir).
 
-use crate::entropy::ShakeRng;
+use crate::entropy::EntropySource;
 use core::fmt;
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
@@ -58,8 +58,8 @@ impl Fp {
         Self::new(u64::from_le_bytes(bytes))
     }
 
-    /// Samples a uniformly random element of F_p without modulo bias.
-    pub fn random(rng: &mut ShakeRng) -> Self {
+    /// Samples a uniformly random element of F_p without modulo bias from any [`EntropySource`].
+    pub fn random<E: EntropySource + ?Sized>(rng: &mut E) -> Self {
         loop {
             let v = rng.next_u64();
             if v < GOLDILOCKS_MODULUS {
@@ -452,6 +452,7 @@ pub fn eval_base_poly_at_fp2(coeffs: &[Fp], z: Fp2) -> Fp2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entropy::ShakeRng;
 
     #[test]
     fn goldilocks_roots_and_inverses() {

@@ -420,4 +420,45 @@ mod tests {
         s.squeeze(&mut chunked[33..]);
         assert_eq!(whole, chunked);
     }
+
+    #[test]
+    fn nist_fips202_long_message_vectors() {
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            bytes_to_hex(&sha3_256(&million_a)),
+            "5c8875ae474a3634ba4fd55ec85bffd661f32aca75c6d699d0cdcb6c115891c1"
+        );
+        assert_eq!(
+            bytes_to_hex(&sha3_512(&million_a)),
+            "3c3a876da14034ab60627c077bb98f7e120a2a5370212dffb3385a18d4f38859\
+             ed311d0a9d5141ce9cc5c66ee689b266a8aa18ace8282a0e0db596c90b0a7b87"
+        );
+        let mut shake_1m = [0u8; 64];
+        shake256(&million_a, &mut shake_1m);
+        assert_eq!(
+            bytes_to_hex(&shake_1m),
+            "3578a7a4ca9137569cdf76ed617d31bb994fca9c1bbf8b184013de8234dfd13a\
+             3fd124d4df76c0a539ee7dd2f6e1ec346124c815d9410e145eb561bcd97b18ab"
+        );
+
+        let m4096: Vec<u8> = (0..4096).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        assert_eq!(
+            bytes_to_hex(&sha3_256(&m4096)),
+            "5f88784df41974bc3d3706dd885daaed38f2091a682cfc63b48e969b91ca5618"
+        );
+        assert_eq!(
+            bytes_to_hex(&sha3_512(&m4096)),
+            "b6fe20e8dca914baedac01100a87b9a7a42044c0ba89abf4ac3d54dc4a8579b6\
+             4e5d26dc2629c643e858d45ba79493352e3d150c65ed7e6c48dfbacf0de1c290"
+        );
+        let mut shake_4k = [0u8; 128];
+        shake256(&m4096, &mut shake_4k);
+        assert_eq!(
+            bytes_to_hex(&shake_4k),
+            "a5a1415875b2787b04b11d56939d6edca244e9eb3872ac889daf89b711fe7a87\
+             699c53425cd3394823db0529e649b986c3ec3f12c75dc7e45fb59504b1c28113f\
+             8ad39d09a8b1d9bdb09ff7b16b2e46e13173cf7f5b6631730e22377743c4a1dd\
+             4fc0481ef78890cd2d1d92a87df29cfc9df19808124734871dc1b145abf8639"
+        );
+    }
 }

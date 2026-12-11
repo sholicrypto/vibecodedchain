@@ -1,38 +1,43 @@
-//! From-scratch Pure-Hash TRUE-ZK DEEP-FRI STARK over Goldilocks F_p / F_{p^2} + SHAKE256.
+//! Standalone Lab Primitive: Blinded DEEP-FRI STARK over Goldilocks `F_p` / `F_{p^2}` + `SHAKE256`.
 //!
-//! v0.3 Cryptographic Hardening (per 50-expert audit):
-//! 1. TRUE ZERO-KNOWLEDGE TRACE BLINDING:
-//!    Every trace column polynomial is blinded as `T~_k(x) = T_k(x) + Z_H(x) * B_k(x)` where
-//!    `B_k(x)` has 36 fresh OS-random coefficients (`36 > 32 FRI queries + 2 OOD points`),
-//!    making Lagrange interpolation of private balances from proof openings mathematically
-//!    IMPOSSIBLE (strictly 0 bits leaked!).
-//! 2. 128-BIT EXTENSION-FIELD SOUNDNESS (`F_{p^2} = F_p[u]/(u^2 - 7)`):
-//!    OOD point `z`, AIR combination weights `alpha_i`, DEEP weights `beta_k`, and FRI folding
-//!    challenges `gamma_r` are all sampled from 128-bit `F_{p^2}` (~120+ bit soundness!).
-//! 3. STRICT MERKLE DEPTH VALIDATION on every opening.
-//! 4. ZERO elliptic curves, ZERO pairings, ZERO trusted setup, ZERO algebraic hash functions!
+//! v0.5 Status & Honest Threat Model:
+//! - Quarantined to the standalone `lab` and unit tests (NOT part of v0.5 ledger consensus).
+//! - **Public-input caveat:** `final_acc` is a single 64-bit Goldilocks field accumulator for a toy
+//!   lab transfer trace, NOT a collision-resistant private-note commitment. Until an AIR statement
+//!   binds real hidden notes + Merkle openings, treat this module strictly as an experimental IOP
+//!   benchmark/demo.
+//! - **Provable vs. conjectured soundness (rate `rho = 1/16`, `NUM_FRI_QUERIES = 64`):**
+//!   - Provable Johnson-bound query error: `(sqrt(rho))^64 = (1/4)^64 = 2^-128`.
+//!   - Under the conjectured proximity gap up to capacity (`1 - rho`), query error is `rho^64 = 2^-256`
+//!     (capped by the 128-bit `F_{p^2}` extension-field grinding/combination soundness).
+//! - **Zero-knowledge hygiene:**
+//!   - Trace blinding `T~_k(x) = T_k(x) + Z_H(x) * B_k(x)` with `BLIND_COEFFS = 68 > 64 queries + 2 OOD`.
+//!   - Every Merkle leaf across trace, composition, and all 8 FRI layers is salted with 16 random bytes.
+//! - Zero elliptic curves, zero pairings, zero trusted setup, zero algebraic hash functions.
 
-use crate::entropy::ShakeRng;
+use crate::entropy::{EntropySource, OsEntropy, ShakeRng};
 use crate::field::{Fp, Fp2, eval_base_poly_at_fp2, eval_on_coset, interpolate_subgroup};
 use crate::keccak::{Hash256, Transcript};
 use crate::merkle::{MerkleProof, MerkleTree};
 
 pub const TRACE_LEN: usize = 32;
 pub const LOG_TRACE_LEN: u32 = 5;
-/// Number of independent random blinding coefficients per column (`36 > 32 queries + 2 OOD points`).
-pub const BLIND_COEFFS: usize = 36;
-/// FRI starting degree bound (composition polynomial degree <= 103 < 128).
-pub const MAX_DEGREE_BOUND: usize = 128;
-pub const NUM_FRI_ROUNDS: usize = 7; // log2(128) = 7 folds -> degree 0 constant!
-pub const BLOWUP_FACTOR: usize = 16;
-pub const LDE_DOMAIN_LEN: usize = MAX_DEGREE_BOUND * BLOWUP_FACTOR; // 2048
-pub const LOG_LDE_LEN: u32 = 11;
-/// Index step on LDE domain corresponding to multiplying by `omega_H`: `2048 / 32 = 64`.
-const LDE_TRACE_STEP: usize = LDE_DOMAIN_LEN / TRACE_LEN; // 64
+/// Independent random blinding coefficients per trace column (`68 > 64 queries + 2 OOD points`).
+pub const BLIND_COEFFS: usize = 68;
+/// FRI starting degree bound: `deg(T~_k) <= 99`, quadratic AIR quotients `deg(C) <= 167 < 256`.
+pub const MAX_DEGREE_BOUND: usize = 256;
+pub const NUM_FRI_ROUNDS: usize = 8; // log2(256) = 8 folds -> degree-0 constant
+pub const BLOWUP_FACTOR: usize = 16; // rho = 1/16
+pub const LDE_DOMAIN_LEN: usize = MAX_DEGREE_BOUND * BLOWUP_FACTOR; // 4096
+pub const LOG_LDE_LEN: u32 = 12;
+/// Index step on LDE domain corresponding to multiplying by `omega_H`: `4096 / 32 = 128`.
+const LDE_TRACE_STEP: usize = LDE_DOMAIN_LEN / TRACE_LEN; // 128
 pub const NUM_COLS: usize = 7;
 pub const NUM_CONSTRAINTS: usize = 13;
-pub const NUM_FRI_QUERIES: usize = 32; // 16^-32 = 2^-128 query soundness!
+/// 64 FRI queries -> provable Johnson-bound query error `(sqrt(1/16))^64 = 2^-128`.
+pub const NUM_FRI_QUERIES: usize = 64;
 pub const MAX_AMOUNT_BITS: usize = TRACE_LEN - 1; // 31 bits (< 2^31)
+pub const LEAF_SALT_LEN: usize = 16;
 
 /// Public statement verified by any node without learning private balances or transfer amount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,8 +149,10 @@ impl ExecutionTrace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FriLayerOpening {
     pub val_pos: Fp2,
+    pub salt_pos: [u8; LEAF_SALT_LEN],
     pub proof_pos: MerkleProof,
     pub val_neg: Fp2,
+    pub salt_neg: [u8; LEAF_SALT_LEN],
     pub proof_neg: MerkleProof,
 }
 
@@ -153,13 +160,15 @@ pub struct FriLayerOpening {
 pub struct StarkQueryOpening {
     pub index: usize,
     pub trace_row: [Fp; NUM_COLS],
+    pub trace_salt: [u8; LEAF_SALT_LEN],
     pub trace_proof: MerkleProof,
     pub comp_val: Fp2,
+    pub comp_salt: [u8; LEAF_SALT_LEN],
     pub comp_proof: MerkleProof,
     pub fri_layers: Vec<FriLayerOpening>,
 }
 
-/// Complete Pure-Hash True-ZK DEEP-FRI STARK Proof over F_{p^2}.
+/// Complete Pure-Hash Blinded DEEP-FRI STARK Proof over `F_{p^2}` (standalone lab primitive).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StarkProof {
     pub public_inputs: StarkPublicInputs,
@@ -170,29 +179,61 @@ pub struct StarkProof {
     pub ood_trace_next: [Fp2; NUM_COLS],
     /// Out-of-domain evaluation `C(z)` in `F_{p^2}`.
     pub ood_comp: Fp2,
-    /// Merkle roots of all 7 FRI folding rounds.
+    /// Merkle roots of all 8 FRI folding rounds.
     pub fri_roots: Vec<Hash256>,
-    /// Final collapsed constant in `F_{p^2}` after 7 folds.
+    /// Final collapsed constant in `F_{p^2}` after 8 folds.
     pub fri_final_constant: Fp2,
-    /// Random query openings proving proximity + DEEP consistency.
+    /// 64 random query openings proving proximity + DEEP consistency.
     pub queries: Vec<StarkQueryOpening>,
 }
 
 impl StarkProof {
+    /// Exact serialized byte length of this proof (no stale magic constants).
     pub fn approx_byte_len(&self) -> usize {
-        32 * (2 + self.fri_roots.len())
-            + 8 * 3
-            + 16 * (2 * NUM_COLS + 2)
-            + self.queries.len() * (NUM_COLS * 8 + 16 + (11 + 11 + 56) * 32)
+        let mut total = 3 * 8 // public_inputs (3 x Fp)
+            + 2 * 32 // trace_root + comp_root
+            + (2 * NUM_COLS + 1) * 16 // ood_trace_curr + ood_trace_next + ood_comp
+            + 4 + self.fri_roots.len() * 32 // fri_roots length + roots
+            + 16 // fri_final_constant
+            + 4; // queries length
+        for q in &self.queries {
+            total += 8 // index
+                + NUM_COLS * 8 // trace_row
+                + LEAF_SALT_LEN // trace_salt
+                + 8 + 4 + q.trace_proof.siblings.len() * 32 // trace_proof
+                + 16 // comp_val
+                + LEAF_SALT_LEN // comp_salt
+                + 8 + 4 + q.comp_proof.siblings.len() * 32 // comp_proof
+                + 4; // fri_layers length
+            for fl in &q.fri_layers {
+                total += 16 + LEAF_SALT_LEN + 8 + 4 + fl.proof_pos.siblings.len() * 32;
+                total += 16 + LEAF_SALT_LEN + 8 + 4 + fl.proof_neg.siblings.len() * 32;
+            }
+        }
+        total
     }
 }
 
-fn serialize_row(row: &[Fp; NUM_COLS]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(NUM_COLS * 8);
+fn serialize_salted_row(row: &[Fp; NUM_COLS], salt: &[u8; LEAF_SALT_LEN]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(NUM_COLS * 8 + LEAF_SALT_LEN);
     for v in row {
         b.extend_from_slice(&v.to_le_bytes());
     }
+    b.extend_from_slice(salt);
     b
+}
+
+fn serialize_salted_fp2(val: Fp2, salt: &[u8; LEAF_SALT_LEN]) -> [u8; 16 + LEAF_SALT_LEN] {
+    let mut b = [0u8; 16 + LEAF_SALT_LEN];
+    b[0..16].copy_from_slice(&val.to_le_bytes());
+    b[16..].copy_from_slice(salt);
+    b
+}
+
+fn random_salt<E: EntropySource + ?Sized>(rng: &mut E) -> [u8; LEAF_SALT_LEN] {
+    let mut s = [0u8; LEAF_SALT_LEN];
+    rng.fill_bytes(&mut s);
+    s
 }
 
 fn squeeze_fp(transcript: &mut Transcript, label: &[u8]) -> Fp {
@@ -311,7 +352,7 @@ fn eval_deep_point_fp2(
 }
 
 /// Computes blinded trace polynomial `T~_k(x) = T_k(x) + (x^N - 1) * B_k(x)` of degree < N + BLIND_COEFFS.
-fn blind_trace_poly(base_poly: &[Fp], rng: &mut ShakeRng) -> Vec<Fp> {
+fn blind_trace_poly<E: EntropySource + ?Sized>(base_poly: &[Fp], rng: &mut E) -> Vec<Fp> {
     debug_assert_eq!(base_poly.len(), TRACE_LEN);
     let blind: Vec<Fp> = (0..BLIND_COEFFS).map(|_| Fp::random(rng)).collect();
     let mut out = vec![Fp::ZERO; TRACE_LEN + BLIND_COEFFS];
@@ -326,21 +367,29 @@ fn blind_trace_poly(base_poly: &[Fp], rng: &mut ShakeRng) -> Vec<Fp> {
     out
 }
 
-/// Generates a Pure-Hash TRUE-ZK DEEP-FRI STARK proof with fresh fail-closed OS blinding entropy.
+/// Generates a Pure-Hash Blinded DEEP-FRI STARK proof with fresh fail-closed OS entropy.
 pub fn stark_prove(trace: &ExecutionTrace) -> StarkProof {
-    let mut blind_rng = ShakeRng::from_os();
-    stark_prove_with_rng(trace, &mut blind_rng)
+    let mut entropy = OsEntropy;
+    stark_prove_with_entropy(trace, &mut entropy)
 }
 
-/// Generates a Pure-Hash TRUE-ZK DEEP-FRI STARK proof using explicit `rng` for blinding.
+/// Generates a Pure-Hash Blinded DEEP-FRI STARK proof using explicit `ShakeRng` (for deterministic tests).
 pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> StarkProof {
+    stark_prove_with_entropy(trace, rng)
+}
+
+/// Generates a Pure-Hash Blinded DEEP-FRI STARK proof using any [`EntropySource`].
+pub fn stark_prove_with_entropy<E: EntropySource + ?Sized>(
+    trace: &ExecutionTrace,
+    rng: &mut E,
+) -> StarkProof {
     let pub_in = trace.public_inputs;
     let omega_h = Fp::two_adic_root(LOG_TRACE_LEN);
     let omega_d = Fp::two_adic_root(LOG_LDE_LEN);
     let coset_shift = Fp::GENERATOR;
 
-    // 1. Interpolate each trace column over H, add zero-knowledge blinding Z_H(x)*B_k(x),
-    //    and compute Low-Degree Extension on coset g * D (size 2048).
+    // 1. Interpolate each trace column over H, add trace blinding Z_H(x)*B_k(x),
+    //    and compute Low-Degree Extension on coset g * D (size 4096).
     let mut trace_polys: Vec<Vec<Fp>> = Vec::with_capacity(NUM_COLS);
     let mut trace_lde: Vec<Vec<Fp>> = Vec::with_capacity(NUM_COLS);
     for col in &trace.cols {
@@ -351,19 +400,22 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
         trace_lde.push(lde);
     }
 
-    // 2. Commit blinded trace LDE rows in a pure SHAKE256 Merkle tree.
+    // 2. Commit salted blinded trace LDE rows in a pure SHAKE256 Merkle tree.
     let mut trace_rows: Vec<[Fp; NUM_COLS]> = Vec::with_capacity(LDE_DOMAIN_LEN);
+    let mut trace_salts: Vec<[u8; LEAF_SALT_LEN]> = Vec::with_capacity(LDE_DOMAIN_LEN);
     let mut trace_raw_leaves: Vec<Vec<u8>> = Vec::with_capacity(LDE_DOMAIN_LEN);
     for j in 0..LDE_DOMAIN_LEN {
         let row: [Fp; NUM_COLS] = core::array::from_fn(|k| trace_lde[k][j]);
-        trace_raw_leaves.push(serialize_row(&row));
+        let salt = random_salt(rng);
+        trace_raw_leaves.push(serialize_salted_row(&row, &salt));
         trace_rows.push(row);
+        trace_salts.push(salt);
     }
     let trace_tree = MerkleTree::from_raw_leaves(&trace_raw_leaves);
     let trace_root = trace_tree.root();
 
     // 3. Fiat-Shamir transcript (SHAKE256): squeeze 128-bit F_{p^2} constraint alphas.
-    let mut transcript = Transcript::new(b"VIBECODED-ZK-DEEP-FRI-STARK-V3-FP2");
+    let mut transcript = Transcript::new(b"VIBECODED-LAB-DEEP-FRI-STARK-V5-FP2");
     transcript.absorb_u64(b"total_supply", pub_in.total_supply.as_u64());
     transcript.absorb_u64(b"init_acc", pub_in.init_acc.as_u64());
     transcript.absorb_u64(b"final_acc", pub_in.final_acc.as_u64());
@@ -372,8 +424,10 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
     let alphas: [Fp2; NUM_CONSTRAINTS] =
         core::array::from_fn(|_| squeeze_fp2(&mut transcript, b"alpha-fp2"));
 
-    // 4. Evaluate Composition Polynomial C(x) in F_{p^2} on coset g * D.
+    // 4. Evaluate Composition Polynomial C(x) in F_{p^2} on coset g * D (with per-leaf salts).
     let mut comp_lde = Vec::with_capacity(LDE_DOMAIN_LEN);
+    let mut comp_salts = Vec::with_capacity(LDE_DOMAIN_LEN);
+    let mut comp_raw_leaves = Vec::with_capacity(LDE_DOMAIN_LEN);
     let mut x = coset_shift;
     for j in 0..LDE_DOMAIN_LEN {
         let next_j = (j + LDE_TRACE_STEP) % LDE_DOMAIN_LEN;
@@ -387,11 +441,13 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
             &pub_in,
             &alphas,
         );
+        let salt = random_salt(rng);
+        comp_raw_leaves.push(serialize_salted_fp2(c_val, &salt).to_vec());
         comp_lde.push(c_val);
+        comp_salts.push(salt);
         x *= omega_d;
     }
 
-    let comp_raw_leaves: Vec<Vec<u8>> = comp_lde.iter().map(|v| v.to_le_bytes().to_vec()).collect();
     let comp_tree = MerkleTree::from_raw_leaves(&comp_raw_leaves);
     let comp_root = comp_tree.root();
     transcript.absorb_bytes(b"comp_root", &comp_root.0);
@@ -411,7 +467,7 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
     }
     transcript.absorb_bytes(b"ood_comp", &ood_comp.to_le_bytes());
 
-    // 6. Build DEEP composition polynomial Q(x) in F_{p^2} on g * D (degree < 128).
+    // 6. Build DEEP composition polynomial Q(x) in F_{p^2} on g * D (degree < 256).
     let betas: [Fp2; 2 * NUM_COLS + 1] =
         core::array::from_fn(|_| squeeze_fp2(&mut transcript, b"deep-beta-fp2"));
 
@@ -432,9 +488,10 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
         x *= omega_d;
     }
 
-    // 7. FRI Commit Phase: 7 folding rounds over F_{p^2} until degree 0 (constant).
+    // 7. FRI Commit Phase: 8 folding rounds over F_{p^2} until degree 0 (constant), salted leaves.
     let inv_two = Fp2::from_base(Fp::TWO.inv());
     let mut fri_layers_evals: Vec<Vec<Fp2>> = Vec::with_capacity(NUM_FRI_ROUNDS);
+    let mut fri_layers_salts: Vec<Vec<[u8; LEAF_SALT_LEN]>> = Vec::with_capacity(NUM_FRI_ROUNDS);
     let mut fri_trees: Vec<MerkleTree> = Vec::with_capacity(NUM_FRI_ROUNDS);
     let mut fri_roots: Vec<Hash256> = Vec::with_capacity(NUM_FRI_ROUNDS);
 
@@ -442,16 +499,20 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
     let mut cur_omega = omega_d;
 
     for _round in 0..NUM_FRI_ROUNDS {
-        let raw_leaves: Vec<Vec<u8>> = current_layer
-            .iter()
-            .map(|v| v.to_le_bytes().to_vec())
-            .collect();
+        let mut salts = Vec::with_capacity(current_layer.len());
+        let mut raw_leaves = Vec::with_capacity(current_layer.len());
+        for &v in &current_layer {
+            let s = random_salt(rng);
+            raw_leaves.push(serialize_salted_fp2(v, &s).to_vec());
+            salts.push(s);
+        }
         let tree = MerkleTree::from_raw_leaves(&raw_leaves);
         let root = tree.root();
         transcript.absorb_bytes(b"fri_root", &root.0);
         let gamma = squeeze_fp2(&mut transcript, b"fri-gamma-fp2");
 
         fri_layers_evals.push(current_layer.clone());
+        fri_layers_salts.push(salts);
         fri_trees.push(tree);
         fri_roots.push(root);
 
@@ -475,7 +536,7 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
     let fri_final_constant = current_layer[0];
     transcript.absorb_bytes(b"fri_final", &fri_final_constant.to_le_bytes());
 
-    // 8. FRI Query Phase: open NUM_FRI_QUERIES = 32 random coset positions.
+    // 8. FRI Query Phase: open NUM_FRI_QUERIES = 64 random coset positions.
     let mut queries = Vec::with_capacity(NUM_FRI_QUERIES);
     for _ in 0..NUM_FRI_QUERIES {
         let idx0 = (transcript.challenge_u64(b"fri-query") as usize) % LDE_DOMAIN_LEN;
@@ -488,8 +549,10 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
             let neg = pos + half;
             fri_openings.push(FriLayerOpening {
                 val_pos: fri_layers_evals[r][pos],
+                salt_pos: fri_layers_salts[r][pos],
                 proof_pos: fri_trees[r].open(pos),
                 val_neg: fri_layers_evals[r][neg],
+                salt_neg: fri_layers_salts[r][neg],
                 proof_neg: fri_trees[r].open(neg),
             });
             cur_idx = pos;
@@ -497,8 +560,10 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
         queries.push(StarkQueryOpening {
             index: idx0,
             trace_row: trace_rows[idx0],
+            trace_salt: trace_salts[idx0],
             trace_proof: trace_tree.open(idx0),
             comp_val: comp_lde[idx0],
+            comp_salt: comp_salts[idx0],
             comp_proof: comp_tree.open(idx0),
             fri_layers: fri_openings,
         });
@@ -517,7 +582,7 @@ pub fn stark_prove_with_rng(trace: &ExecutionTrace, rng: &mut ShakeRng) -> Stark
     }
 }
 
-/// Verifies a Pure-Hash TRUE-ZK DEEP-FRI STARK proof over 128-bit F_{p^2}.
+/// Verifies a Pure-Hash Blinded DEEP-FRI STARK proof over 128-bit `F_{p^2}` (standalone lab primitive).
 pub fn stark_verify(proof: &StarkProof) -> bool {
     if proof.fri_roots.len() != NUM_FRI_ROUNDS || proof.queries.len() != NUM_FRI_QUERIES {
         return false;
@@ -528,7 +593,7 @@ pub fn stark_verify(proof: &StarkProof) -> bool {
     let omega_d = Fp::two_adic_root(LOG_LDE_LEN);
     let coset_shift = Fp::GENERATOR;
 
-    let mut transcript = Transcript::new(b"VIBECODED-ZK-DEEP-FRI-STARK-V3-FP2");
+    let mut transcript = Transcript::new(b"VIBECODED-LAB-DEEP-FRI-STARK-V5-FP2");
     transcript.absorb_u64(b"total_supply", pub_in.total_supply.as_u64());
     transcript.absorb_u64(b"init_acc", pub_in.init_acc.as_u64());
     transcript.absorb_u64(b"final_acc", pub_in.final_acc.as_u64());
@@ -583,13 +648,16 @@ pub fn stark_verify(proof: &StarkProof) -> bool {
         {
             return false;
         }
-        if !MerkleTree::verify_raw(&proof.trace_root, &serialize_row(&q.trace_row), &q.trace_proof)
-        {
+        if !MerkleTree::verify_raw(
+            &proof.trace_root,
+            &serialize_salted_row(&q.trace_row, &q.trace_salt),
+            &q.trace_proof,
+        ) {
             return false;
         }
         if !MerkleTree::verify_raw(
             &proof.comp_root,
-            &q.comp_val.to_le_bytes(),
+            &serialize_salted_fp2(q.comp_val, &q.comp_salt),
             &q.comp_proof,
         ) {
             return false;
@@ -628,14 +696,14 @@ pub fn stark_verify(proof: &StarkProof) -> bool {
             }
             if !MerkleTree::verify_raw(
                 &proof.fri_roots[r],
-                &opening.val_pos.to_le_bytes(),
+                &serialize_salted_fp2(opening.val_pos, &opening.salt_pos),
                 &opening.proof_pos,
             ) {
                 return false;
             }
             if !MerkleTree::verify_raw(
                 &proof.fri_roots[r],
-                &opening.val_neg.to_le_bytes(),
+                &serialize_salted_fp2(opening.val_neg, &opening.salt_neg),
                 &opening.proof_neg,
             ) {
                 return false;
@@ -689,10 +757,10 @@ mod tests {
         assert!(stark_verify(&p1), "blinded F_p2 STARK proof #1 must verify");
         assert!(stark_verify(&p2), "blinded F_p2 STARK proof #2 must verify");
 
-        // Regression test for S4-E1: Fresh blinding produces completely distinct trace roots!
+        // Fresh blinding produces completely distinct trace roots on each prove call.
         assert_ne!(p1.trace_root, p2.trace_root);
 
-        // Regression test for S4-E1: Attempting Lagrange interpolation of 32 opened coset rows
+        // Attempting Lagrange interpolation of 64 opened coset rows
         // CANNOT recover `init_sender = 1_000_000` at x = 1!
         let omega_d = Fp::two_adic_root(LOG_LDE_LEN);
         let mut xs = Vec::new();
@@ -746,6 +814,19 @@ mod tests {
         })
         .unwrap();
         let mut proof = stark_prove(&trace);
+        assert_eq!(proof.queries.len(), 64);
+        assert_eq!(proof.fri_roots.len(), 8);
+        assert!(proof.approx_byte_len() > 200_000);
+
+        // Tampering a single bit in a Merkle leaf salt MUST reject!
+        let mut bad_salt = proof.clone();
+        bad_salt.queries[0].trace_salt[0] ^= 1;
+        assert!(!stark_verify(&bad_salt));
+
+        let mut bad_fri_salt = proof.clone();
+        bad_fri_salt.queries[0].fri_layers[0].salt_pos[0] ^= 1;
+        assert!(!stark_verify(&bad_fri_salt));
+
         proof.fri_final_constant += Fp2::ONE;
         assert!(!stark_verify(&proof));
     }
