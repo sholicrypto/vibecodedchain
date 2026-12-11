@@ -1,6 +1,8 @@
 # Vibecoded Chain
 
 > **Early WIP (`v0.4`, experimental & unaudited) — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software)**
+>
+> **Disclaimer:** **No token exists and none has been created — this is just code on GitHub.**
 
 ### Why This Exists (In Plain English)
 
