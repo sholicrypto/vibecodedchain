@@ -166,7 +166,8 @@ impl PlanetaryConstellation {
         payload: CausalPayload,
     ) -> CausalCell {
         let leaf = continuum.reserve_normal_leaf().expect("reserve leaf");
-        let past_cone = self.lattice.current_frontier();
+        let mut past_cone = self.lattice.current_frontier();
+        past_cone.truncate(32);
         let network_id = self.lattice.network_id;
         let payload_digest = payload.digest();
         let bits = match &payload {

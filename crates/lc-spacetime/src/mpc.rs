@@ -11,7 +11,9 @@
 //!   reveals nothing about the shared secret.
 
 use lc_minicrypt::entropy::EntropySource;
-use lc_minicrypt::field::{Fp, eval_poly, lagrange_eval, lagrange_weights_at_zero};
+use lc_minicrypt::field::{
+    Fp, GOLDILOCKS_MODULUS, eval_poly, lagrange_eval, lagrange_weights_at_zero,
+};
 use lc_quantum::otp::{OtpError, OtpTape};
 
 /// A single party's Shamir share `(x_id, y_val)` in Goldilocks F_p.
@@ -124,7 +126,17 @@ pub fn shamir_share<E: EntropySource + ?Sized>(
 }
 
 /// Reconstructs the secret at `x = 0` via exact Lagrange interpolation from `shares`.
+/// Panics if any `party_id == 0`, `party_id >= GOLDILOCKS_MODULUS`, or duplicate `party_id` is passed.
 pub fn shamir_reconstruct(shares: &[Share]) -> Fp {
+    let mut seen = std::collections::HashSet::with_capacity(shares.len());
+    for s in shares {
+        assert!(
+            s.party_id > 0 && (s.party_id as u64) < GOLDILOCKS_MODULUS,
+            "Shamir party_id must be in 1..GOLDILOCKS_MODULUS (got {})",
+            s.party_id
+        );
+        assert!(seen.insert(s.party_id), "duplicate Shamir party_id {}", s.party_id);
+    }
     let xs: Vec<Fp> = shares.iter().map(|s| Fp::new(s.party_id as u64)).collect();
     let ys: Vec<Fp> = shares.iter().map(|s| s.value).collect();
     lagrange_eval(&xs, &ys, Fp::ZERO)
@@ -133,17 +145,18 @@ pub fn shamir_reconstruct(shares: &[Share]) -> Fp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MpcByzantineError {
     InsufficientShares,
+    InvalidOrDuplicatePartyId,
     NoConsistentQuorum,
 }
 
-/// v0.3 Active Byzantine-Resilient Reconstruction (Reed-Solomon / Degree-t Consistency Check)!
+/// Active Byzantine-Resilient Reconstruction (Reed-Solomon Unique Degree-`t` Consistency Check).
 ///
-/// Given `n` shares (e.g. `n = 5, t = 2`) where up to 1 malicious Byzantine node returned garbage:
-/// Checks all `(t + 1)`-subsets for a unique degree-`t` polynomial agreeing with at least
-/// `t + 2` nodes (strict majority consistency!).
+/// Rejects `party_id == 0` or duplicate `party_id`s, enforces the exact Reed-Solomon unique
+/// decoding bound `2 * best_agree > n + t`, and rejects ties between distinct polynomials!
 ///
-/// Returns `Ok((true_secret, detected_byzantine_party_ids))` or `Err(NoConsistentQuorum)` if too
-/// many nodes lied!
+/// For default `(n = 5, t = 2)`: requires `best_agree >= 4` (`2 * 4 = 8 > 7`), detecting 1 liar.
+/// Note: 2 colluding Byzantine nodes out of 5 cannot be uniquely corrected without external
+/// verification (e.g. comparing reconstructed cold key against known `cold_pk`).
 pub fn reconstruct_verified_byzantine(
     shares: &[Share],
     t: usize,
@@ -152,6 +165,15 @@ pub fn reconstruct_verified_byzantine(
     let k = t + 1;
     if n < k + 1 {
         return Err(MpcByzantineError::InsufficientShares);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(n);
+    for s in shares {
+        if s.party_id == 0
+            || (s.party_id as u64) >= GOLDILOCKS_MODULUS
+            || !seen.insert(s.party_id)
+        {
+            return Err(MpcByzantineError::InvalidOrDuplicatePartyId);
+        }
     }
 
     // Enumerate k-combinations of indices (fast for federation sizes n <= 15, t <= 4)
@@ -173,6 +195,7 @@ pub fn reconstruct_verified_byzantine(
     let mut best_secret: Option<Fp> = None;
     let mut best_agree = 0usize;
     let mut best_liars: Vec<usize> = Vec::new();
+    let mut tied_distinct = false;
 
     loop {
         let xs: Vec<Fp> = comb.iter().map(|&i| Fp::new(shares[i].party_id as u64)).collect();
@@ -190,10 +213,14 @@ pub fn reconstruct_verified_byzantine(
             }
         }
 
+        let cand_secret = lagrange_eval(&xs, &ys, Fp::ZERO);
         if agree > best_agree {
             best_agree = agree;
-            best_secret = Some(lagrange_eval(&xs, &ys, Fp::ZERO));
+            best_secret = Some(cand_secret);
             best_liars = liars;
+            tied_distinct = false;
+        } else if agree == best_agree && best_secret != Some(cand_secret) {
+            tied_distinct = true;
         }
 
         if !next_comb(&mut comb, n) {
@@ -201,8 +228,8 @@ pub fn reconstruct_verified_byzantine(
         }
     }
 
-    // Require strictly > t + 1 agreeing shares (e.g., >= 4 of 5 for t = 2) so 1 liar cannot spoof!
-    if best_agree >= k + 1 {
+    // Reed-Solomon unique decoding bound: strictly `2 * best_agree > n + t` and no distinct tie!
+    if !tied_distinct && 2 * best_agree > n + t && best_agree >= k + 1 {
         Ok((best_secret.unwrap(), best_liars))
     } else {
         Err(MpcByzantineError::NoConsistentQuorum)
@@ -291,6 +318,10 @@ pub fn bgw_multiply<E: EntropySource + ?Sized>(
     assert_eq!(a.len(), n);
     assert_eq!(b.len(), n);
     assert!(n >= 2 * t + 1, "BGW multiplication requires n >= 2t + 1");
+    for i in 0..n {
+        assert_eq!(a[i].party_id, i + 1, "BGW requires shares ordered party_id=1..=n");
+        assert_eq!(b[i].party_id, i + 1, "BGW requires shares ordered party_id=1..=n");
+    }
 
     // Step 1 & 2: local multiplication + fresh degree-t resharing over OTP channels.
     // `received[j][i]` = share `h_i(j)` received by party `j` from party `i`.
@@ -421,5 +452,34 @@ mod tests {
         let (rec, liars) = reconstruct_verified_byzantine(&os_shares, t).unwrap();
         assert_eq!(rec, secret_a);
         assert!(liars.is_empty());
+
+        // M9: duplicate party_id & party_id==0 MUST fail gracefully (no divide-by-zero panic!)
+        let mut dup = os_shares.clone();
+        dup[1].party_id = dup[0].party_id;
+        assert_eq!(
+            reconstruct_verified_byzantine(&dup, t),
+            Err(MpcByzantineError::InvalidOrDuplicatePartyId)
+        );
+        let mut zero_id = os_shares.clone();
+        zero_id[0].party_id = 0;
+        assert_eq!(
+            reconstruct_verified_byzantine(&zero_id, t),
+            Err(MpcByzantineError::InvalidOrDuplicatePartyId)
+        );
+
+        // M9: unique decoding bound rejects ambiguous (n=5, t=1) with 2 liars agreeing on fake poly
+        let s1 = shamir_share(Fp::new(100), 5, 1, &mut OsEntropy);
+        let mut fake_s1 = shamir_share(Fp::new(999), 5, 1, &mut OsEntropy);
+        let mut mixed = s1.clone();
+        // Make shares 3 and 4 lie on fake_s1 sharing point with share 2 (3 agree on s1, 3 on fake -> tie!)
+        let xs = [Fp::new(3), Fp::new(4)];
+        let ys = [s1[2].value, fake_s1[3].value];
+        fake_s1[4].value = lagrange_eval(&xs, &ys, Fp::new(5));
+        mixed[3] = fake_s1[3];
+        mixed[4] = fake_s1[4];
+        assert_eq!(
+            reconstruct_verified_byzantine(&mixed, 1),
+            Err(MpcByzantineError::NoConsistentQuorum)
+        );
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! Structural improvements in Milestone 2:
 //! - Eliminated `wots_pk` / `next_wots_pk` ratchet fields completely: every cell carries a
-//!   720-byte (at h=10) FIPS 205 `XmssAccountSig` (`leaf_idx`, WOTS+ chains, Merkle auth path).
+//!   740-byte (at h=10, 744B serialized) randomized FIPS 205 `XmssAccountSig` (`leaf_idx`,
+//!   16-byte randomizer, WOTS+ chains, Merkle auth path).
 //! - Added `TreeRollover` (signed by last 8 reserved leaves) and updated `ContinuumGenesis` &
 //!   `ColdRootRecovery` to exact NIST FIPS 205 `SLH-DSA-SHAKE-128f`.
 //! - `cell_id` covers EVERY byte of the cell except `spam_nonce` (including `network_id`,
@@ -276,7 +277,7 @@ pub struct CausalCell {
 
 impl CausalCell {
     /// Computes the canonical 256-bit signing digest covering EVERY byte of the cell except
-    /// `account_sig.wots_sig`, `account_sig.auth_path`, and `spam_nonce`.
+    /// `account_sig` (`randomizer`, `wots_sig`, `auth_path` — all bound into `cell_id`) and `spam_nonce`.
     pub fn compute_signing_digest(
         network_id: &Hash256,
         past_cone: &[Hash512],

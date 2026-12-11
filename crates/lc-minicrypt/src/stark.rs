@@ -1,28 +1,27 @@
-//! Standalone Lab Primitive: Blinded DEEP-FRI STARK over Goldilocks `F_p` / `F_{p^2}` + `SHAKE256`.
+//! Standalone Lab Primitive: DEEP-FRI STARK IOP over Goldilocks `F_p` / `F_{p^2}` + `SHAKE256`.
 //!
-//! v0.5 Status & Honest Threat Model:
-//! - Quarantined to the standalone `lab` and unit tests (NOT part of v0.5 ledger consensus).
-//! - **Public-input caveat:** `final_acc` is a single 64-bit Goldilocks field accumulator for a toy
-//!   lab transfer trace, NOT a collision-resistant private-note commitment. Until an AIR statement
-//!   binds real hidden notes + Merkle openings, treat this module strictly as an experimental IOP
-//!   benchmark/demo.
-//! - **Provable vs. conjectured soundness (rate `rho = 1/16`, `NUM_FRI_QUERIES = 64`):**
+//! v0.5.1 Status & Honest Threat Model:
+//! - Quarantined to the standalone `lab` and unit tests (NOT part of ledger consensus).
+//! - **Not full formal zero-knowledge yet:** trace polynomials include random blinding (`Z_H * B_k`)
+//!   and every Merkle leaf is salted with 16 random bytes (blocking naive trace interpolation and
+//!   leaf-hash dictionary lookups), **but** `C(x)` and FRI layers are not independently blinded and
+//!   `final_acc` is a 64-bit Goldilocks demo accumulator, NOT a hiding private-note commitment.
+//! - **Range-checked solvency (31-bit bounds on `amount`, `final_sender`, AND `init_receiver`):**
+//!   `0 <= amount, final_sender, init_receiver < 2^31` mathematically prevents mod-`p` balance
+//!   wraparound on BOTH sender and receiver columns.
+//! - **Provable vs. conjectured soundness (`rho = 1/16`, `NUM_FRI_QUERIES = 64`):**
 //!   - Provable Johnson-bound query error: `(sqrt(rho))^64 = (1/4)^64 = 2^-128`.
-//!   - Under the conjectured proximity gap up to capacity (`1 - rho`), query error is `rho^64 = 2^-256`
-//!     (capped by the 128-bit `F_{p^2}` extension-field grinding/combination soundness).
-//! - **Zero-knowledge hygiene:**
-//!   - Trace blinding `T~_k(x) = T_k(x) + Z_H(x) * B_k(x)` with `BLIND_COEFFS = 68 > 64 queries + 2 OOD`.
-//!   - Every Merkle leaf across trace, composition, and all 8 FRI layers is salted with 16 random bytes.
+//!   - Conjectured proximity gap up to capacity (`1 - rho`): `rho^64 = 2^-256` (capped by `F_{p^2}`).
 //! - Zero elliptic curves, zero pairings, zero trusted setup, zero algebraic hash functions.
 
-use crate::entropy::{EntropySource, OsEntropy, ShakeRng};
+use crate::entropy::{EntropySource, ShakeRng};
 use crate::field::{Fp, Fp2, eval_base_poly_at_fp2, eval_on_coset, interpolate_subgroup};
 use crate::keccak::{Hash256, Transcript};
 use crate::merkle::{MerkleProof, MerkleTree};
 
 pub const TRACE_LEN: usize = 32;
 pub const LOG_TRACE_LEN: u32 = 5;
-/// Independent random blinding coefficients per trace column (`68 > 64 queries + 2 OOD points`).
+/// Random blinding coefficients per trace column (defeats naive Lagrange trace interpolation).
 pub const BLIND_COEFFS: usize = 68;
 /// FRI starting degree bound: `deg(T~_k) <= 99`, quadratic AIR quotients `deg(C) <= 167 < 256`.
 pub const MAX_DEGREE_BOUND: usize = 256;
@@ -32,14 +31,14 @@ pub const LDE_DOMAIN_LEN: usize = MAX_DEGREE_BOUND * BLOWUP_FACTOR; // 4096
 pub const LOG_LDE_LEN: u32 = 12;
 /// Index step on LDE domain corresponding to multiplying by `omega_H`: `4096 / 32 = 128`.
 const LDE_TRACE_STEP: usize = LDE_DOMAIN_LEN / TRACE_LEN; // 128
-pub const NUM_COLS: usize = 7;
-pub const NUM_CONSTRAINTS: usize = 13;
+pub const NUM_COLS: usize = 9;
+pub const NUM_CONSTRAINTS: usize = 17;
 /// 64 FRI queries -> provable Johnson-bound query error `(sqrt(1/16))^64 = 2^-128`.
 pub const NUM_FRI_QUERIES: usize = 64;
 pub const MAX_AMOUNT_BITS: usize = TRACE_LEN - 1; // 31 bits (< 2^31)
 pub const LEAF_SALT_LEN: usize = 16;
 
-/// Public statement verified by any node without learning private balances or transfer amount.
+/// Public statement verified by the lab STARK IOP (prototype: not full formal ZK yet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StarkPublicInputs {
     pub total_supply: Fp,
@@ -56,7 +55,7 @@ pub struct TransferWitness {
     pub init_acc: Fp,
 }
 
-/// Complete trace table: 7 columns x 32 rows.
+/// Complete trace table: 9 columns x 32 rows.
 #[derive(Clone, Debug)]
 pub struct ExecutionTrace {
     pub cols: [Vec<Fp>; NUM_COLS],
@@ -69,6 +68,9 @@ impl ExecutionTrace {
         let max_val = (1u64 << MAX_AMOUNT_BITS) - 1;
         if w.amount > max_val {
             return Err("transfer amount exceeds 31-bit solvency bound");
+        }
+        if w.init_receiver > max_val {
+            return Err("receiver balance exceeds 31-bit solvency bound");
         }
         if w.amount > w.init_sender {
             return Err("insufficient sender balance (solvency violation)");
@@ -84,6 +86,7 @@ impl ExecutionTrace {
         let mut pow2 = Fp::ONE;
         let mut acc = w.init_acc;
         let mut rem_acc = Fp::ZERO;
+        let mut recv_rem = Fp::new(w.init_receiver);
 
         for i in 0..TRACE_LEN {
             let bit_u64 = if i < MAX_AMOUNT_BITS {
@@ -96,8 +99,14 @@ impl ExecutionTrace {
             } else {
                 0
             };
+            let recv_bit_u64 = if i < MAX_AMOUNT_BITS {
+                (w.init_receiver >> i) & 1
+            } else {
+                0
+            };
             let bit = Fp::new(bit_u64);
             let rem_bit = Fp::new(rem_bit_u64);
+            let recv_bit = Fp::new(recv_bit_u64);
 
             cols[0][i] = sender;
             cols[1][i] = receiver;
@@ -106,6 +115,8 @@ impl ExecutionTrace {
             cols[4][i] = acc;
             cols[5][i] = rem_bit;
             cols[6][i] = rem_acc;
+            cols[7][i] = recv_bit;
+            cols[8][i] = recv_rem;
 
             if i + 1 < TRACE_LEN {
                 let delta = bit * pow2;
@@ -117,12 +128,14 @@ impl ExecutionTrace {
                     + bit * Fp::new(7)
                     + Fp::new(13);
                 let next_rem_acc = rem_acc + rem_bit * pow2;
+                let next_recv_rem = recv_rem - recv_bit * pow2;
 
                 sender = next_sender;
                 receiver = next_receiver;
                 pow2 = pow2 + pow2;
                 acc = next_acc;
                 rem_acc = next_rem_acc;
+                recv_rem = next_recv_rem;
             }
         }
 
@@ -270,7 +283,7 @@ fn squeeze_ood_point_fp2(transcript: &mut Transcript) -> Fp2 {
     }
 }
 
-/// Evaluates the 13 AIR quotient constraints in 128-bit `F_{p^2}` at point `x in F_{p^2}`.
+/// Evaluates the 17 AIR quotient constraints in 128-bit `F_{p^2}` at point `x in F_{p^2}`.
 fn eval_air_composition_fp2(
     x: Fp2,
     curr: &[Fp2; NUM_COLS],
@@ -299,6 +312,7 @@ fn eval_air_composition_fp2(
     let e0 = curr[2] * (curr[2] - Fp2::ONE) * z_h_inv;
     let e1 = curr[5] * (curr[5] - Fp2::ONE) * z_h_inv;
     let e2 = (curr[0] + curr[1] - total_supply) * z_h_inv;
+    let e3 = curr[7] * (curr[7] - Fp2::ONE) * z_h_inv;
 
     // Transition constraints on H \ {last} (divided by Z_trans)
     let delta = curr[2] * curr[3];
@@ -308,17 +322,20 @@ fn eval_air_composition_fp2(
     let expected_acc = curr[4].square() + next[0] * c17 + next[1] * c31 + curr[2] * c7 + c13;
     let r3 = (next[4] - expected_acc) * z_trans_inv;
     let r4 = (next[6] - (curr[6] + curr[5] * curr[3])) * z_trans_inv;
+    let r5 = (next[8] - (curr[8] - curr[7] * curr[3])) * z_trans_inv;
 
     // Boundary constraints at i = 0 (x = 1)
     let b0 = (curr[3] - Fp2::ONE) * b_first_inv;
     let b1 = (curr[4] - init_acc) * b_first_inv;
     let b2 = curr[6] * b_first_inv;
+    let b5 = (curr[8] - curr[1]) * b_first_inv;
 
     // Boundary constraints at i = N - 1 (x = omega_H^(N-1))
     let b3 = (curr[4] - final_acc) * b_last_inv;
     let b4 = (curr[6] - curr[0]) * b_last_inv;
+    let b6 = curr[8] * b_last_inv;
 
-    let qs = [e0, e1, e2, r0, r1, r2, r3, r4, b0, b1, b2, b3, b4];
+    let qs = [e0, e1, e2, e3, r0, r1, r2, r3, r4, r5, b0, b1, b2, b3, b4, b5, b6];
     let mut sum = Fp2::ZERO;
     for i in 0..NUM_CONSTRAINTS {
         sum += alphas[i] * qs[i];
@@ -367,9 +384,9 @@ fn blind_trace_poly<E: EntropySource + ?Sized>(base_poly: &[Fp], rng: &mut E) ->
     out
 }
 
-/// Generates a Pure-Hash Blinded DEEP-FRI STARK proof with fresh fail-closed OS entropy.
+/// Generates a Pure-Hash DEEP-FRI STARK proof with fresh OS-seeded entropy (1 `/dev/urandom` read).
 pub fn stark_prove(trace: &ExecutionTrace) -> StarkProof {
-    let mut entropy = OsEntropy;
+    let mut entropy = ShakeRng::from_os();
     stark_prove_with_entropy(trace, &mut entropy)
 }
 
@@ -802,6 +819,65 @@ mod tests {
         wrap.public_inputs.total_supply = fake_sender + wrap.cols[1][0];
         let wrap_proof = stark_prove(&wrap);
         assert!(!stark_verify(&wrap_proof));
+
+        // Receiver mod-p wraparound forgery (`init_receiver = p - 10`, `amount = 50`, `final_recv = 40`):
+        // MUST fail both ExecutionTrace::build AND raw AIR verification!
+        let p_minus_10 = crate::field::GOLDILOCKS_MODULUS - 10;
+        assert!(
+            ExecutionTrace::build(TransferWitness {
+                init_sender: 100,
+                init_receiver: p_minus_10,
+                amount: 50,
+                init_acc: Fp::new(7),
+            })
+            .is_err()
+        );
+        // Even a dishonest prover forging a raw trace with init_receiver = p - 10 MUST be rejected by AIR!
+        let mut raw_cols: [Vec<Fp>; NUM_COLS] = core::array::from_fn(|_| vec![Fp::ZERO; TRACE_LEN]);
+        let mut s = Fp::new(100);
+        let mut r = Fp::new(p_minus_10);
+        let mut pw = Fp::ONE;
+        let mut ac = Fp::new(7);
+        let mut ra = Fp::ZERO;
+        let mut rr = r;
+        for i in 0..TRACE_LEN {
+            let b = Fp::new(if i < MAX_AMOUNT_BITS { (50u64 >> i) & 1 } else { 0 });
+            let rb = Fp::new(if i < MAX_AMOUNT_BITS { (50u64 >> i) & 1 } else { 0 });
+            let rcv_b = Fp::new(if i < MAX_AMOUNT_BITS { (p_minus_10 >> i) & 1 } else { 0 });
+            raw_cols[0][i] = s;
+            raw_cols[1][i] = r;
+            raw_cols[2][i] = b;
+            raw_cols[3][i] = pw;
+            raw_cols[4][i] = ac;
+            raw_cols[5][i] = rb;
+            raw_cols[6][i] = ra;
+            raw_cols[7][i] = rcv_b;
+            raw_cols[8][i] = rr;
+            if i + 1 < TRACE_LEN {
+                let d = b * pw;
+                let ns = s - d;
+                let nr = r + d;
+                ac = ac.square() + ns * Fp::new(17) + nr * Fp::new(31) + b * Fp::new(7) + Fp::new(13);
+                ra = ra + rb * pw;
+                rr = rr - rcv_b * pw;
+                s = ns;
+                r = nr;
+                pw = pw + pw;
+            }
+        }
+        let forged_recv_trace = ExecutionTrace::from_raw(
+            raw_cols.clone(),
+            StarkPublicInputs {
+                total_supply: Fp::new(100) + Fp::new(p_minus_10),
+                init_acc: Fp::new(7),
+                final_acc: raw_cols[4][TRACE_LEN - 1],
+            },
+        );
+        let forged_recv_proof = stark_prove(&forged_recv_trace);
+        assert!(
+            !stark_verify(&forged_recv_proof),
+            "receiver mod-p wraparound forgery MUST be rejected by AIR!"
+        );
     }
 
     #[test]

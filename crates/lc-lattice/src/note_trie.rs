@@ -1,10 +1,10 @@
-//! Pure-Minicrypt incremental binary Merkle trie for `note_state_root` (SHA3-256 only).
+//! Pure-Minicrypt incremental binary Merkle trie for `note_state_root` (domain-separated `SHAKE256` 256-bit).
 //!
 //! Properties:
 //! - Strictly order-independent: identical sets of live `(note_id, commitment, value)` records
 //!   ALWAYS produce the exact same 256-bit root regardless of insertion/deletion order.
 //! - Incremental O(log N) updates on insert/remove (never sorts all live notes per call).
-//! - Zero external crates, zero algebraic/lattice assumptions (pure SHA3-256 domain-separated).
+//! - Zero external crates, zero algebraic/lattice assumptions (domain-separated `SHAKE256`).
 
 use lc_minicrypt::keccak::{Hash256, Hash512};
 
@@ -80,9 +80,14 @@ impl TrieNode {
         }
     }
 
-    fn insert(node: Option<Box<Self>>, key: Hash512, leaf_hash: Hash256, depth: usize) -> Box<Self> {
+    fn insert(
+        node: Option<Box<Self>>,
+        key: Hash512,
+        leaf_hash: Hash256,
+        depth: usize,
+    ) -> (Box<Self>, bool) {
         match node {
-            None => Box::new(Self::make_leaf(key, leaf_hash)),
+            None => (Box::new(Self::make_leaf(key, leaf_hash)), true),
             Some(boxed) => match *boxed {
                 TrieNode::Leaf {
                     key: existing_key,
@@ -90,32 +95,34 @@ impl TrieNode {
                     ..
                 } => {
                     if existing_key == key {
-                        return Box::new(Self::make_leaf(key, leaf_hash));
+                        return (Box::new(Self::make_leaf(key, leaf_hash)), false);
                     }
                     assert!(depth < 512, "512-bit SHA3-512 collision");
                     // Split into a branch at `depth` and re-insert both keys cleanly.
                     let b_old = key_bit(&existing_key, depth);
                     let b_new = key_bit(&key, depth);
                     if b_old == b_new {
-                        let child = Self::insert(
+                        let (child, inserted) = Self::insert(
                             Some(Box::new(Self::make_leaf(existing_key, existing_lh))),
                             key,
                             leaf_hash,
                             depth + 1,
                         );
-                        if b_new {
+                        let branch = if b_new {
                             Box::new(Self::make_branch(None, Some(child)))
                         } else {
                             Box::new(Self::make_branch(Some(child), None))
-                        }
+                        };
+                        (branch, inserted)
                     } else {
                         let old_leaf = Box::new(Self::make_leaf(existing_key, existing_lh));
                         let new_leaf = Box::new(Self::make_leaf(key, leaf_hash));
-                        if b_new {
+                        let branch = if b_new {
                             Box::new(Self::make_branch(Some(old_leaf), Some(new_leaf)))
                         } else {
                             Box::new(Self::make_branch(Some(new_leaf), Some(old_leaf)))
-                        }
+                        };
+                        (branch, true)
                     }
                 }
                 TrieNode::Branch {
@@ -124,19 +131,25 @@ impl TrieNode {
                     ..
                 } => {
                     assert!(depth < 512, "512-bit key depth exceeded");
-                    if key_bit(&key, depth) {
-                        right = Some(Self::insert(right, key, leaf_hash, depth + 1));
+                    let inserted = if key_bit(&key, depth) {
+                        let (child, ins) = Self::insert(right, key, leaf_hash, depth + 1);
+                        right = Some(child);
+                        ins
                     } else {
-                        left = Some(Self::insert(left, key, leaf_hash, depth + 1));
-                    }
-                    Box::new(Self::make_branch(left, right))
+                        let (child, ins) = Self::insert(left, key, leaf_hash, depth + 1);
+                        left = Some(child);
+                        ins
+                    };
+                    (Box::new(Self::make_branch(left, right)), inserted)
                 }
             },
         }
     }
 
-    fn remove(node: Option<Box<Self>>, key: &Hash512, depth: usize) -> Option<Box<Self>> {
-        let boxed = node?;
+    fn remove(node: Option<Box<Self>>, key: &Hash512, depth: usize) -> (Option<Box<Self>>, bool) {
+        let Some(boxed) = node else {
+            return (None, false);
+        };
         match *boxed {
             TrieNode::Leaf {
                 key: existing_key,
@@ -144,13 +157,16 @@ impl TrieNode {
                 node_hash,
             } => {
                 if &existing_key == key {
-                    None
+                    (None, true)
                 } else {
-                    Some(Box::new(TrieNode::Leaf {
-                        key: existing_key,
-                        leaf_hash,
-                        node_hash,
-                    }))
+                    (
+                        Some(Box::new(TrieNode::Leaf {
+                            key: existing_key,
+                            leaf_hash,
+                            node_hash,
+                        })),
+                        false,
+                    )
                 }
             }
             TrieNode::Branch {
@@ -158,12 +174,16 @@ impl TrieNode {
                 mut right,
                 ..
             } => {
-                if key_bit(key, depth) {
-                    right = Self::remove(right, key, depth + 1);
+                let removed = if key_bit(key, depth) {
+                    let (child, rem) = Self::remove(right, key, depth + 1);
+                    right = child;
+                    rem
                 } else {
-                    left = Self::remove(left, key, depth + 1);
-                }
-                match (left, right) {
+                    let (child, rem) = Self::remove(left, key, depth + 1);
+                    left = child;
+                    rem
+                };
+                let next = match (left, right) {
                     (None, None) => None,
                     // Canonical path compression: collapse single-leaf branch back into Leaf
                     // so the trie shape is 100% independent of insertion/deletion history!
@@ -173,13 +193,14 @@ impl TrieNode {
                         Some(single)
                     }
                     (l, r) => Some(Box::new(Self::make_branch(l, r))),
-                }
+                };
+                (next, removed)
             }
         }
     }
 }
 
-/// Incremental, order-independent SHA3-256 binary Merkle trie over all live notes.
+/// Incremental, order-independent `SHAKE256` binary Merkle trie over all live notes.
 #[derive(Clone, Debug, Default)]
 pub struct NoteMerkleTrie {
     root: Option<Box<TrieNode>>,
@@ -199,21 +220,27 @@ impl NoteMerkleTrie {
         self.len == 0
     }
 
-    pub fn insert(&mut self, rec: &NoteRecord, is_new: bool) {
+    /// Inserts or updates `rec`, returning `true` iff a new key was inserted.
+    pub fn insert(&mut self, rec: &NoteRecord) -> bool {
         let lh = rec.leaf_hash();
         let cur = self.root.take();
-        self.root = Some(TrieNode::insert(cur, rec.note_id, lh, 0));
-        if is_new {
+        let (next, inserted) = TrieNode::insert(cur, rec.note_id, lh, 0);
+        self.root = Some(next);
+        if inserted {
             self.len += 1;
         }
+        inserted
     }
 
-    pub fn remove(&mut self, note_id: &Hash512, existed: bool) {
+    /// Removes `note_id` if present, returning `true` iff an existing key was removed.
+    pub fn remove(&mut self, note_id: &Hash512) -> bool {
         let cur = self.root.take();
-        self.root = TrieNode::remove(cur, note_id, 0);
-        if existed {
+        let (next, removed) = TrieNode::remove(cur, note_id, 0);
+        self.root = next;
+        if removed {
             self.len -= 1;
         }
+        removed
     }
 
     /// Returns the deterministic 256-bit state root in O(1).
@@ -246,23 +273,26 @@ mod tests {
         let d = make_rec(b"note-d", 999);
 
         let mut t1 = NoteMerkleTrie::new();
-        t1.insert(&a, true);
-        t1.insert(&b, true);
-        t1.insert(&c, true);
-        t1.insert(&d, true);
-        t1.remove(&b.note_id, true);
+        assert!(t1.insert(&a));
+        assert!(!t1.insert(&a)); // idempotent update does not double-count len
+        assert!(t1.insert(&b));
+        assert!(t1.insert(&c));
+        assert!(t1.insert(&d));
+        assert!(t1.remove(&b.note_id));
+        assert!(!t1.remove(&b.note_id)); // removing missing key is safe no-op
 
         let mut t2 = NoteMerkleTrie::new();
-        t2.insert(&d, true);
-        t2.insert(&a, true);
-        t2.insert(&c, true);
+        assert!(t2.insert(&d));
+        assert!(t2.insert(&a));
+        assert!(t2.insert(&c));
 
         assert_eq!(t1.root(), t2.root());
         assert_eq!(t1.len(), 3);
 
-        t1.remove(&a.note_id, true);
-        t1.remove(&c.note_id, true);
-        t1.remove(&d.note_id, true);
+        assert!(t1.remove(&a.note_id));
+        assert!(t1.remove(&c.note_id));
+        assert!(t1.remove(&d.note_id));
+        assert_eq!(t1.len(), 0);
         assert_eq!(t1.root(), NoteMerkleTrie::new().root());
     }
 }

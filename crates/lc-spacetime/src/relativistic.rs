@@ -76,14 +76,23 @@ impl SpacetimeCoord {
         c_dt * c_dt - d * d
     }
 
+    pub fn is_finite(&self) -> bool {
+        self.x_m.is_finite() && self.y_m.is_finite() && self.z_m.is_finite() && self.t_ns.is_finite()
+    }
+
     /// True iff `self` and `other` are STRICTLY spacelike-separated (`|dt| < d / c`).
     pub fn is_spacelike_separated(&self, other: &Self) -> bool {
-        (other.t_ns - self.t_ns).abs() < self.light_travel_time_ns(other)
+        self.is_finite()
+            && other.is_finite()
+            && (other.t_ns - self.t_ns).abs() < self.light_travel_time_ns(other)
     }
 
     /// True iff `child` lies strictly inside `self`'s future causal light-cone:
     /// `child.t_ns > self.t_ns` AND `c * (child.t_ns - self.t_ns) >= distance(self, child)`.
     pub fn precedes_causally(&self, child: &Self) -> bool {
+        if !self.is_finite() || !child.is_finite() {
+            return false;
+        }
         let dt = child.t_ns - self.t_ns;
         dt > 0.0 && (dt + 1e-6) >= self.light_travel_time_ns(child)
     }
@@ -239,10 +248,14 @@ impl RelativisticCommitTranscript {
     }
 
     /// Verifies BOTH Special Relativity causal separation (`|dt| < d / c`) AND algebraic binding!
+    /// Rejects non-finite (`NaN` / `inf`) spacetime coordinates cleanly.
     pub fn verify(&self) -> Result<(), RelativisticError> {
         let elapsed_ns = (self.reveal_coord.t_ns - self.commit_coord.t_ns).abs();
         let light_limit_ns = self.commit_coord.light_travel_time_ns(&self.reveal_coord);
-        if elapsed_ns >= light_limit_ns {
+        if !self.commit_coord.is_finite()
+            || !self.reveal_coord.is_finite()
+            || !(elapsed_ns < light_limit_ns)
+        {
             return Err(RelativisticError::CausalWindowViolated {
                 elapsed_ns,
                 light_limit_ns,
@@ -293,6 +306,14 @@ mod tests {
             &mut rng,
         );
         assert!(honest.verify().is_ok());
+
+        // Non-finite NaN coordinate MUST be rejected!
+        let mut nan_tx = honest.clone();
+        nan_tx.reveal_coord.t_ns = f64::NAN;
+        assert!(matches!(
+            nan_tx.verify(),
+            Err(RelativisticError::CausalWindowViolated { .. })
+        ));
 
         // 2. Collusion attack relaying challenge `x` at vacuum speed of light (1.0c) -> REJECTED!
         let relay = RelativisticCommitTranscript::attempt_collusion_relay(

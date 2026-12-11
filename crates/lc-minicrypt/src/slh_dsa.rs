@@ -694,7 +694,11 @@ pub struct XmssAccountRoot {
 
 impl XmssAccountRoot {
     pub fn leaf_count(&self) -> u32 {
-        1u32 << self.height
+        if Self::is_valid_height(self.height) {
+            1u32 << self.height
+        } else {
+            0
+        }
     }
 
     pub fn is_valid_height(h: u8) -> bool {
@@ -702,18 +706,25 @@ impl XmssAccountRoot {
     }
 }
 
-/// One-time XMSS account signature (720 bytes for h=10: leaf_idx + 35*16B WOTS+ + 10*16B path).
+/// One-time randomized XMSS account signature (740 bytes for h=10:
+/// leaf_idx + 16B per-signature randomizer `r` + 35*16B WOTS+ + 10*16B Merkle path).
+///
+/// The secret-keyed per-signature randomizer `r` prevents chosen-message birthday collisions
+/// on the 16-byte FIPS 205 WOTS+ message digest (raising security from `2^64` to full `2^128`
+/// target second-preimage resistance, analogous to `R` in FIPS 205 `H_msg`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XmssAccountSig {
     pub leaf_idx: u32,
+    pub randomizer: [u8; N],
     pub wots_sig: [[u8; N]; WOTS_LEN],
     pub auth_path: Vec<[u8; N]>,
 }
 
 impl XmssAccountSig {
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + WOTS_LEN * N + self.auth_path.len() * N);
+        let mut out = Vec::with_capacity(8 + N + WOTS_LEN * N + self.auth_path.len() * N);
         out.extend_from_slice(&self.leaf_idx.to_le_bytes());
+        out.extend_from_slice(&self.randomizer);
         for w in &self.wots_sig {
             out.extend_from_slice(w);
         }
@@ -725,16 +736,41 @@ impl XmssAccountSig {
     }
 }
 
-/// Maps a 32-byte cell signing digest into a domain-separated 16-byte FIPS 205 WOTS+ message
-/// keyed by `(pk_seed, tree_epoch, leaf_idx)`.
+/// Derives an unpredictable per-signature 16-byte randomizer `r` using secret `sk_seed` (PRF)
+/// plus optional fresh entropy (hedged FIPS 205-style `PRF_msg`).
+fn xmss_account_prf_randomizer(
+    sk_seed: &[u8; N],
+    pk_seed: &[u8; N],
+    tree_epoch: u64,
+    leaf_idx: u32,
+    signing_digest_32: &[u8; 32],
+    opt_rand: Option<[u8; N]>,
+) -> [u8; N] {
+    let mut s = Sponge::shake256();
+    s.absorb(b"VC-XMSS-ACCT-RAND-V51");
+    s.absorb(sk_seed);
+    s.absorb(pk_seed);
+    s.absorb(&tree_epoch.to_le_bytes());
+    s.absorb(&leaf_idx.to_le_bytes());
+    s.absorb(signing_digest_32);
+    if let Some(rnd) = opt_rand {
+        s.absorb(&rnd);
+    }
+    s.squeeze_array::<N>()
+}
+
+/// Maps a 32-byte cell signing digest into a randomized, domain-separated 16-byte FIPS 205 WOTS+
+/// message keyed by `(randomizer, pk_seed, tree_epoch, leaf_idx)`.
 pub fn xmss_account_msg_digest(
+    randomizer: &[u8; N],
     pk_seed: &[u8; N],
     tree_epoch: u64,
     leaf_idx: u32,
     signing_digest_32: &[u8; 32],
 ) -> [u8; N] {
     let mut s = Sponge::shake256();
-    s.absorb(b"VC-XMSS-ACCT-MSG-V5");
+    s.absorb(b"VC-XMSS-ACCT-MSG-V51");
+    s.absorb(randomizer);
     s.absorb(pk_seed);
     s.absorb(&tree_epoch.to_le_bytes());
     s.absorb(&leaf_idx.to_le_bytes());
@@ -796,7 +832,16 @@ pub fn xmss_account_sign_with_cache(
     assert_eq!(cached_nodes.len(), 2 * n_leaves);
     assert!((leaf_idx as usize) < n_leaves);
 
-    let msg_n = xmss_account_msg_digest(pk_seed, tree_epoch, leaf_idx, signing_digest_32);
+    let randomizer = xmss_account_prf_randomizer(
+        sk_seed,
+        pk_seed,
+        tree_epoch,
+        leaf_idx,
+        signing_digest_32,
+        None,
+    );
+    let msg_n =
+        xmss_account_msg_digest(&randomizer, pk_seed, tree_epoch, leaf_idx, signing_digest_32);
     let mut w_adrs = Adrs::default();
     w_adrs.set_layer_address(0);
     w_adrs.set_tree_address(tree_epoch);
@@ -813,6 +858,7 @@ pub fn xmss_account_sign_with_cache(
 
     XmssAccountSig {
         leaf_idx,
+        randomizer,
         wots_sig,
         auth_path,
     }
@@ -836,6 +882,7 @@ pub fn xmss_account_verify(
     }
 
     let msg_n = xmss_account_msg_digest(
+        &sig.randomizer,
         &account_root.pk_seed,
         tree_epoch,
         sig.leaf_idx,
@@ -952,6 +999,9 @@ mod tests {
         let sig = xmss_account_sign_with_cache(&sk_seed, &pk_seed, 0, height, 17, &digest, &cache);
         assert!(xmss_account_verify(&root, 0, &digest, &sig));
         assert!(!xmss_account_verify(&root, 1, &digest, &sig)); // wrong tree_epoch
+        let mut bad_rand = sig.clone();
+        bad_rand.randomizer[0] ^= 1;
+        assert!(!xmss_account_verify(&root, 0, &digest, &bad_rand));
         let mut bad = sig.clone();
         bad.auth_path[2][0] ^= 1;
         assert!(!xmss_account_verify(&root, 0, &digest, &bad));

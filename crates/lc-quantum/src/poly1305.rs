@@ -186,14 +186,14 @@ pub fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     tag
 }
 
-/// Constant-time 16-byte tag equality check.
-#[inline]
+/// Constant-time 16-byte tag equality check (black-boxed against short-circuit optimization).
+#[inline(never)]
 pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
     let mut diff = 0u8;
     for i in 0..16 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i]) ^ core::hint::black_box(b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -219,26 +219,141 @@ mod tests {
         assert!(poly1305_clamped_r_is_zero(&[0u8; 32]));
     }
 
-    /// Additional RFC 8439 Appendix A.3 Test Vector #1 (empty/short/boundary inputs).
-    #[test]
-    fn rfc8439_poly1305_detects_single_bit_flip_and_matches_a3_vector() {
-        let key: [u8; 32] = [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x36, 0xe5, 0xf6, 0xb5, 0xc5, 0xe0, 0x60, 0x70, 0xf0, 0xef, 0xca, 0x96,
-            0x22, 0x7a, 0x86, 0x3e,
-        ];
-        // When r == 0, Poly1305(msg) == s for any msg!
-        let tag = poly1305_mac(&key, b"Any submission to the IETF");
-        assert_eq!(tag, key[16..32]);
-        assert!(poly1305_clamped_r_is_zero(&key));
+    fn from_hex(s: &str) -> Vec<u8> {
+        let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(clean.len() % 2, 0);
+        (0..clean.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).unwrap())
+            .collect()
+    }
 
-        // Non-zero key flips tag on any 1-bit change in 248-byte fixed Dark Plane MAC input
-        let mut key2 = [0x5Au8; 32];
-        key2[0] = 0x11;
+    fn key32(hex: &str) -> [u8; 32] {
+        from_hex(hex).try_into().unwrap()
+    }
+
+    fn tag16(hex: &str) -> [u8; 16] {
+        from_hex(hex).try_into().unwrap()
+    }
+
+    /// ALL 11 official RFC 8439 Appendix A.3 Poly1305 Test Vectors (#1 through #11),
+    /// covering zero keys, clamping, multi-block, s-addition mod 2^128 overflow,
+    /// full-limb carries, exact 2^130 - 5 / 2^130 - 6 boundaries, and 131-bit reductions.
+    #[test]
+    fn rfc8439_appendix_a3_all_11_poly1305_vectors() {
+        let ietf_msg = b"Any submission to the IETF intended by the Contributor for publication as all or part of an IETF Internet-Draft or RFC and any statement made within the context of an IETF activity is considered an \"IETF Contribution\". Such statements include oral statements in IETF sessions, as well as written and electronic communications made at any time or place, which are addressed to";
+        assert_eq!(ietf_msg.len(), 375);
+
+        let jabberwocky = b"'Twas brillig, and the slithy toves\nDid gyre and gimble in the wabe:\nAll mimsy were the borogoves,\nAnd the mome raths outgrabe.";
+        assert_eq!(jabberwocky.len(), 127);
+
+        // Vector #1: all-zero key & 64-byte zero message
+        assert_eq!(
+            poly1305_mac(&[0u8; 32], &[0u8; 64]),
+            [0u8; 16],
+            "RFC 8439 A.3 #1 failed"
+        );
+
+        // Vector #2: r == 0 -> tag == s regardless of message
+        let k2 = key32("00000000000000000000000000000000 36e5f6b5c5e06070f0efca96227a863e");
+        assert!(poly1305_clamped_r_is_zero(&k2));
+        assert_eq!(
+            poly1305_mac(&k2, ietf_msg),
+            tag16("36e5f6b5c5e06070f0efca96227a863e"),
+            "RFC 8439 A.3 #2 failed"
+        );
+
+        // Vector #3: s == 0, non-zero r, 375-byte message
+        let k3 = key32("36e5f6b5c5e06070f0efca96227a863e 00000000000000000000000000000000");
+        assert_eq!(
+            poly1305_mac(&k3, ietf_msg),
+            tag16("f3477e7cd95417af89a6b8794c310cf0"),
+            "RFC 8439 A.3 #3 failed"
+        );
+
+        // Vector #4: Jabberwocky (127 bytes, partial last block)
+        let k4 = key32("1c9240a5eb55d38af333888604f6b5f0 473917c1402b80099dca5cbc207075c0");
+        assert_eq!(
+            poly1305_mac(&k4, jabberwocky),
+            tag16("4541669a7eaaee61e708dc7cbcc5eb62"),
+            "RFC 8439 A.3 #4 failed"
+        );
+
+        // Vector #5: 130-bit partial reduction boundary
+        let k5 = key32("02000000000000000000000000000000 00000000000000000000000000000000");
+        assert_eq!(
+            poly1305_mac(&k5, &from_hex("ffffffffffffffffffffffffffffffff")),
+            tag16("03000000000000000000000000000000"),
+            "RFC 8439 A.3 #5 failed"
+        );
+
+        // Vector #6: s addition overflows mod 2^128
+        let k6 = key32("02000000000000000000000000000000 ffffffffffffffffffffffffffffffff");
+        assert_eq!(
+            poly1305_mac(&k6, &from_hex("02000000000000000000000000000000")),
+            tag16("03000000000000000000000000000000"),
+            "RFC 8439 A.3 #6 failed"
+        );
+
+        // Vector #7: all-ones limb with carry from lower limb
+        let k7 = key32("01000000000000000000000000000000 00000000000000000000000000000000");
+        let d7 = from_hex(
+            "ffffffffffffffffffffffffffffffff f0ffffffffffffffffffffffffffffff 11000000000000000000000000000000",
+        );
+        assert_eq!(
+            poly1305_mac(&k7, &d7),
+            tag16("05000000000000000000000000000000"),
+            "RFC 8439 A.3 #7 failed"
+        );
+
+        // Vector #8: polynomial result == exact 2^130 - 5 -> reduces to 0
+        let k8 = key32("01000000000000000000000000000000 00000000000000000000000000000000");
+        let d8 = from_hex(
+            "ffffffffffffffffffffffffffffffff fbfefefefefefefefefefefefefefefe 01010101010101010101010101010101",
+        );
+        assert_eq!(
+            poly1305_mac(&k8, &d8),
+            tag16("00000000000000000000000000000000"),
+            "RFC 8439 A.3 #8 failed"
+        );
+
+        // Vector #9: polynomial result == exact 2^130 - 6
+        let k9 = key32("02000000000000000000000000000000 00000000000000000000000000000000");
+        assert_eq!(
+            poly1305_mac(&k9, &from_hex("fdffffffffffffffffffffffffffffff")),
+            tag16("faffffffffffffffffffffffffffffff"),
+            "RFC 8439 A.3 #9 failed"
+        );
+
+        // Vector #10: 5*H + L produces 131-bit intermediate result
+        let k10 = key32("01000000000000000400000000000000 00000000000000000000000000000000");
+        let d10 = from_hex(
+            "e33594d7505e43b90000000000000000 3394d7505e4379cd0100000000000000 00000000000000000000000000000000 01000000000000000000000000000000",
+        );
+        assert_eq!(
+            poly1305_mac(&k10, &d10),
+            tag16("14000000000000005500000000000000"),
+            "RFC 8439 A.3 #10 failed"
+        );
+
+        // Vector #11: 5*H + L produces 131-bit final result
+        let k11 = key32("01000000000000000400000000000000 00000000000000000000000000000000");
+        let d11 = from_hex(
+            "e33594d7505e43b90000000000000000 3394d7505e4379cd0100000000000000 00000000000000000000000000000000",
+        );
+        assert_eq!(
+            poly1305_mac(&k11, &d11),
+            tag16("13000000000000000000000000000000"),
+            "RFC 8439 A.3 #11 failed"
+        );
+
+        // 1-bit flip on 248-byte fixed Dark Plane MAC input
+        let mut key_dp = [0x5Au8; 32];
+        key_dp[0] = 0x11;
         let mut data = [0x33u8; 248];
-        let t1 = poly1305_mac(&key2, &data);
+        let t1 = poly1305_mac(&key_dp, &data);
         data[247] ^= 0x01;
-        let t2 = poly1305_mac(&key2, &data);
+        let t2 = poly1305_mac(&key_dp, &data);
         assert!(!ct_eq_16(&t1, &t2));
     }
 }

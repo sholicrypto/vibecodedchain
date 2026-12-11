@@ -59,7 +59,9 @@ impl SimValidator {
             match rec {
                 WalRecord::StageCell(c) => {
                     let cid = c.cell_id;
-                    if !lattice.is_finalized(&cid) {
+                    if !lattice.is_finalized(&cid)
+                        && !lattice.is_slot_finalized(&c.continuum_id, c.epoch)
+                    {
                         lattice.stage_cell(c).unwrap();
                         gossiped_cells.insert(cid);
                     }
@@ -74,7 +76,9 @@ impl SimValidator {
                 WalRecord::StageBatch(cells) => {
                     for c in cells {
                         let cid = c.cell_id;
-                        if !lattice.is_finalized(&cid) {
+                        if !lattice.is_finalized(&cid)
+                            && !lattice.is_slot_finalized(&c.continuum_id, c.epoch)
+                        {
                             lattice.stage_cell(c).unwrap();
                             gossiped_cells.insert(cid);
                         }
@@ -716,8 +720,9 @@ fn five_validator_chaos_simulator_reordering_drops_and_wal_restarts() {
 
 /// Milestone 5 Chaos Test:
 /// 5 validators seal HETEROGENEOUS multi-cell personal batches (1 WAL fsync + 1 FIPS 205 sig
-/// covering 3 independent cells at once!), suffer WAL restarts + equivocation attempts, and
-/// finalize all 3 honest cells using ONLY 1 signature per validator per batch!
+/// covering 3 independent cells at once!), suffer mid-flight WAL restarts, AND survive a 4-vs-1
+/// equivocation fork where the minority node syncs the winning cell, evicts its losing staged
+/// fork, restarts from WAL cleanly, and finalizes the next epoch!
 #[test]
 fn m5_chaos_multi_cell_personal_batches_wal_restarts() {
     let stamp = SystemTime::now()
@@ -781,6 +786,56 @@ fn m5_chaos_multi_cell_personal_batches_wal_restarts() {
             assert!(n.lattice.is_finalized(&g.cell_id));
         }
     }
+    assert_global_invariants(&nodes);
+
+    // 4-vs-1 Equivocation Fork + Sync + WAL Restart test inside Chaos Simulator:
+    // Node 0 stages losing fork `fa`, Nodes 1..4 finalize winning fork `fb` (4/5 quorum).
+    // Node 0 syncs `fb` with QuorumCert -> evicts `fa` -> restarts from WAL cleanly -> stages ep=2!
+    a.mark_epoch_finalized();
+    let f1 = nodes[0].lattice.current_frontier();
+    let fa = sign_cell(
+        &net_id,
+        &mut a,
+        f1.clone(),
+        CausalPayload::CausalSeal {
+            content_hash: Hash512(sha3_512(b"chaos-4v1-loser")),
+            context_tag: Hash256::domain(b"C", &[b"A"]),
+        },
+        4,
+    );
+    let fb = sign_cell(
+        &net_id,
+        &mut a,
+        f1,
+        CausalPayload::CausalSeal {
+            content_hash: Hash512(sha3_512(b"chaos-4v1-winner")),
+            context_tag: Hash256::domain(b"C", &[b"B"]),
+        },
+        4,
+    );
+    nodes[0].deliver_cell(fa.clone()).unwrap();
+    let mut fb_atts = Vec::new();
+    for i in 1..5 {
+        if let Some(att) = nodes[i].deliver_cell(fb.clone()).unwrap() {
+            fb_atts.push(att);
+        }
+    }
+    for i in 1..5 {
+        for att in &fb_atts {
+            let _ = nodes[i].deliver_att(att);
+        }
+        assert!(nodes[i].lattice.is_finalized(&fb.cell_id));
+    }
+    // Sync winning `fb` + QuorumCert into minority Node 0 and restart Node 0 from WAL!
+    let cert_fb = nodes[1].lattice.quorum_certs[&fb.cell_id].clone();
+    nodes[0]
+        .lattice
+        .apply_finalized_with_cert(fb.clone(), cert_fb)
+        .unwrap();
+    nodes[0].persist_finalized(fb.cell_id);
+    nodes[0].restart(999);
+    assert!(nodes[0].lattice.is_finalized(&fb.cell_id));
+    assert!(!nodes[0].lattice.staged_cells.contains_key(&fa.cell_id));
     assert_global_invariants(&nodes);
 
     let _ = fs::remove_dir_all(&dir);

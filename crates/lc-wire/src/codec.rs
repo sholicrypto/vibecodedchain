@@ -97,6 +97,10 @@ impl<'a> BinReader<'a> {
         Self { buf, pos: 0 }
     }
 
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     pub fn finish(self) -> Result<(), CodecError> {
         if self.pos == self.buf.len() {
             Ok(())
@@ -216,6 +220,7 @@ pub fn decode_xmss_root(r: &mut BinReader<'_>) -> Result<XmssAccountRoot, CodecE
 
 fn encode_xmss_sig(w: &mut BinWriter, sig: &XmssAccountSig) {
     w.write_u32(sig.leaf_idx);
+    w.write_fixed(&sig.randomizer);
     for c in &sig.wots_sig {
         w.write_fixed(c);
     }
@@ -227,6 +232,7 @@ fn encode_xmss_sig(w: &mut BinWriter, sig: &XmssAccountSig) {
 
 fn decode_xmss_sig(r: &mut BinReader<'_>) -> Result<XmssAccountSig, CodecError> {
     let leaf_idx = r.read_u32()?;
+    let randomizer = r.read_fixed::<N>()?;
     let mut wots_sig = [[0u8; N]; WOTS_LEN];
     for slot in &mut wots_sig {
         *slot = r.read_fixed::<N>()?;
@@ -241,6 +247,7 @@ fn decode_xmss_sig(r: &mut BinReader<'_>) -> Result<XmssAccountSig, CodecError> 
     }
     Ok(XmssAccountSig {
         leaf_idx,
+        randomizer,
         wots_sig,
         auth_path,
     })
@@ -303,12 +310,18 @@ fn encode_payload(w: &mut BinWriter, p: &CausalPayload) {
 
 fn decode_payload(r: &mut BinReader<'_>) -> Result<CausalPayload, CodecError> {
     match r.read_u8()? {
-        1 => Ok(CausalPayload::ContinuumGenesis {
-            label: r.read_str()?,
-            cold_pk: decode_slh_pk(r)?,
-            initial_root: decode_xmss_root(r)?,
-            cold_sig: decode_slh_sig(r)?,
-        }),
+        1 => {
+            let label = r.read_str()?;
+            if label.len() > lc_lattice::consensus::MAX_CONTINUUM_LABEL_LEN {
+                return Err(CodecError::LengthLimitExceeded);
+            }
+            Ok(CausalPayload::ContinuumGenesis {
+                label,
+                cold_pk: decode_slh_pk(r)?,
+                initial_root: decode_xmss_root(r)?,
+                cold_sig: decode_slh_sig(r)?,
+            })
+        }
         5 => Ok(CausalPayload::CausalSeal {
             content_hash: Hash512(r.read_fixed::<64>()?),
             context_tag: Hash256(r.read_fixed::<32>()?),
@@ -530,7 +543,12 @@ pub enum PublicWireMessage {
         sector_name: String,
         cell_count: u64,
         finalized_count: u64,
+        /// At most 32 sorted frontier tips (capped so `StatusResp` NEVER blows wire decode limits — `N7`).
         frontier: Vec<Hash512>,
+        /// Total number of frontier tips on this node (even when > 32).
+        frontier_total_count: u64,
+        /// Full 256-bit digest over ALL sorted frontier tips (detects divergence past 32 tips!).
+        frontier_digest: Hash256,
         note_state_root: Hash256,
         sector_pk: SlhPublicKey,
     },
@@ -555,6 +573,30 @@ pub enum PublicWireMessage {
     },
     GetCellReq(Hash512),
     GetCellResp(Option<CausalCell>),
+    /// v0.5.1 ID-set reconciliation sync (C1 / H3): paginate peer's topological `cell_order` IDs.
+    SyncIdsReq {
+        offset: u64,
+        limit: u32,
+    },
+    SyncIdsResp {
+        total_finalized: u64,
+        cell_ids: Vec<Hash512>,
+    },
+    /// v0.5.1 Byte-budgeted batch fetch of finalized `(CausalCell, QuorumCert)` entries by ID.
+    SyncFetchBatchReq {
+        cell_ids: Vec<Hash512>,
+    },
+    SyncFetchBatchResp {
+        entries: Vec<(CausalCell, QuorumCert)>,
+    },
+    /// v0.5.2 On-chain continuum state query (`W1`: enables ColdRootRecovery after backup restore!).
+    ContinuumStatusReq(Hash512),
+    ContinuumStatusResp {
+        exists: bool,
+        expected_epoch: u64,
+        tree_epoch: u64,
+        last_finalized_leaf: Option<u32>,
+    },
 }
 
 pub fn encode_public_msg(msg: &PublicWireMessage) -> Vec<u8> {
@@ -568,6 +610,8 @@ pub fn encode_public_msg(msg: &PublicWireMessage) -> Vec<u8> {
             cell_count,
             finalized_count,
             frontier,
+            frontier_total_count,
+            frontier_digest,
             note_state_root,
             sector_pk,
         } => {
@@ -581,6 +625,8 @@ pub fn encode_public_msg(msg: &PublicWireMessage) -> Vec<u8> {
             for f in frontier {
                 w.write_fixed(&f.0);
             }
+            w.write_u64(*frontier_total_count);
+            w.write_fixed(&frontier_digest.0);
             w.write_fixed(&note_state_root.0);
             encode_slh_pk(&mut w, sector_pk);
         }
@@ -647,6 +693,59 @@ pub fn encode_public_msg(msg: &PublicWireMessage) -> Vec<u8> {
                 None => w.write_bool(false),
             }
         }
+        PublicWireMessage::SyncIdsReq { offset, limit } => {
+            w.write_u8(13);
+            w.write_u64(*offset);
+            w.write_u32(*limit);
+        }
+        PublicWireMessage::SyncIdsResp {
+            total_finalized,
+            cell_ids,
+        } => {
+            w.write_u8(14);
+            w.write_u64(*total_finalized);
+            w.write_u32(cell_ids.len() as u32);
+            for id in cell_ids {
+                w.write_fixed(&id.0);
+            }
+        }
+        PublicWireMessage::SyncFetchBatchReq { cell_ids } => {
+            w.write_u8(15);
+            w.write_u32(cell_ids.len() as u32);
+            for id in cell_ids {
+                w.write_fixed(&id.0);
+            }
+        }
+        PublicWireMessage::SyncFetchBatchResp { entries } => {
+            w.write_u8(16);
+            w.write_u32(entries.len() as u32);
+            for (c, qc) in entries {
+                encode_cell_into(&mut w, c);
+                encode_quorum_cert_into(&mut w, qc);
+            }
+        }
+        PublicWireMessage::ContinuumStatusReq(cid) => {
+            w.write_u8(17);
+            w.write_fixed(&cid.0);
+        }
+        PublicWireMessage::ContinuumStatusResp {
+            exists,
+            expected_epoch,
+            tree_epoch,
+            last_finalized_leaf,
+        } => {
+            w.write_u8(18);
+            w.write_bool(*exists);
+            w.write_u64(*expected_epoch);
+            w.write_u64(*tree_epoch);
+            match last_finalized_leaf {
+                Some(l) => {
+                    w.write_bool(true);
+                    w.write_u32(*l);
+                }
+                None => w.write_bool(false),
+            }
+        }
     }
     w.into_bytes()
 }
@@ -662,10 +761,15 @@ pub fn decode_public_msg(bytes: &[u8]) -> Result<PublicWireMessage, CodecError> 
             let cell_count = r.read_u64()?;
             let finalized_count = r.read_u64()?;
             let fn_cnt = r.read_count()?;
-            let mut frontier = Vec::with_capacity(fn_cnt);
+            if fn_cnt > 64 {
+                return Err(CodecError::LengthLimitExceeded);
+            }
+            let mut frontier = Vec::with_capacity(fn_cnt.min(r.remaining() / 64));
             for _ in 0..fn_cnt {
                 frontier.push(Hash512(r.read_fixed::<64>()?));
             }
+            let frontier_total_count = r.read_u64()?;
+            let frontier_digest = Hash256(r.read_fixed::<32>()?);
             let note_state_root = Hash256(r.read_fixed::<32>()?);
             let sector_pk = decode_slh_pk(&mut r)?;
             PublicWireMessage::StatusResp {
@@ -675,6 +779,8 @@ pub fn decode_public_msg(bytes: &[u8]) -> Result<PublicWireMessage, CodecError> 
                 cell_count,
                 finalized_count,
                 frontier,
+                frontier_total_count,
+                frontier_digest,
                 note_state_root,
                 sector_pk,
             }
@@ -699,7 +805,7 @@ pub fn decode_public_msg(bytes: &[u8]) -> Result<PublicWireMessage, CodecError> 
         },
         6 => {
             let n = r.read_count()?;
-            let mut entries = Vec::with_capacity(n);
+            let mut entries = Vec::with_capacity(n.min(r.remaining() / 256));
             for _ in 0..n {
                 let c = decode_cell_from(&mut r)?;
                 let qc = decode_quorum_cert_from(&mut r)?;
@@ -723,6 +829,63 @@ pub fn decode_public_msg(bytes: &[u8]) -> Result<PublicWireMessage, CodecError> 
             };
             PublicWireMessage::GetCellResp(opt)
         }
+        13 => PublicWireMessage::SyncIdsReq {
+            offset: r.read_u64()?,
+            limit: r.read_u32()?,
+        },
+        14 => {
+            let total_finalized = r.read_u64()?;
+            let n = r.read_count()?;
+            let mut cell_ids = Vec::with_capacity(n.min(r.remaining() / 64));
+            for _ in 0..n {
+                cell_ids.push(Hash512(r.read_fixed::<64>()?));
+            }
+            PublicWireMessage::SyncIdsResp {
+                total_finalized,
+                cell_ids,
+            }
+        }
+        15 => {
+            let n = r.read_count()?;
+            if n > 256 {
+                return Err(CodecError::LengthLimitExceeded);
+            }
+            let mut cell_ids = Vec::with_capacity(n.min(r.remaining() / 64));
+            for _ in 0..n {
+                cell_ids.push(Hash512(r.read_fixed::<64>()?));
+            }
+            PublicWireMessage::SyncFetchBatchReq { cell_ids }
+        }
+        16 => {
+            let n = r.read_count()?;
+            if n > 64 {
+                return Err(CodecError::LengthLimitExceeded);
+            }
+            let mut entries = Vec::with_capacity(n.min(r.remaining() / 256));
+            for _ in 0..n {
+                let c = decode_cell_from(&mut r)?;
+                let qc = decode_quorum_cert_from(&mut r)?;
+                entries.push((c, qc));
+            }
+            PublicWireMessage::SyncFetchBatchResp { entries }
+        }
+        17 => PublicWireMessage::ContinuumStatusReq(Hash512(r.read_fixed::<64>()?)),
+        18 => {
+            let exists = r.read_bool()?;
+            let expected_epoch = r.read_u64()?;
+            let tree_epoch = r.read_u64()?;
+            let last_finalized_leaf = if r.read_bool()? {
+                Some(r.read_u32()?)
+            } else {
+                None
+            };
+            PublicWireMessage::ContinuumStatusResp {
+                exists,
+                expected_epoch,
+                tree_epoch,
+                last_finalized_leaf,
+            }
+        }
         t => return Err(CodecError::InvalidTag(t)),
     };
     r.finish()?;
@@ -737,13 +900,16 @@ pub enum DarkWireMessage {
         share_val: Fp,
     },
     MpcSharePull { session_id: u64 },
+    /// Reply cryptographically bound to the caller's exact request OTP slot `req_seq` (M8).
     MpcShareReply {
+        req_seq: u64,
         session_id: u64,
         party_id: u16,
         share_val: Option<Fp>,
     },
     DarkDeadDrop { drop_id: u64, payload: Vec<u8> },
-    DarkAck { ok: bool, code: u16 },
+    /// Reply cryptographically bound to the caller's exact request OTP slot `req_seq` (M8).
+    DarkAck { req_seq: u64, ok: bool, code: u16 },
 }
 
 pub fn encode_dark_bucket(msg: &DarkWireMessage) -> Result<[u8; DARK_BUCKET_PLAIN_LEN], CodecError> {
@@ -764,11 +930,13 @@ pub fn encode_dark_bucket(msg: &DarkWireMessage) -> Result<[u8; DARK_BUCKET_PLAI
             w.write_u64(*session_id);
         }
         DarkWireMessage::MpcShareReply {
+            req_seq,
             session_id,
             party_id,
             share_val,
         } => {
             w.write_u8(3);
+            w.write_u64(*req_seq);
             w.write_u64(*session_id);
             w.write_u16(*party_id);
             match share_val {
@@ -787,19 +955,22 @@ pub fn encode_dark_bucket(msg: &DarkWireMessage) -> Result<[u8; DARK_BUCKET_PLAI
             w.write_u64(*drop_id);
             w.write_bytes(payload);
         }
-        DarkWireMessage::DarkAck { ok, code } => {
+        DarkWireMessage::DarkAck { req_seq, ok, code } => {
             w.write_u8(5);
+            w.write_u64(*req_seq);
             w.write_bool(*ok);
             w.write_u16(*code);
         }
     }
-    let body = w.into_bytes();
+    let mut body = w.into_bytes();
     if body.len() > DARK_BUCKET_PLAIN_LEN - 2 {
+        lc_minicrypt::entropy::zeroize_bytes(&mut body);
         return Err(CodecError::DarkPayloadTooLarge);
     }
     let mut bucket = [0u8; DARK_BUCKET_PLAIN_LEN];
     bucket[0..2].copy_from_slice(&(body.len() as u16).to_le_bytes());
     bucket[2..2 + body.len()].copy_from_slice(&body);
+    lc_minicrypt::entropy::zeroize_bytes(&mut body);
     Ok(bucket)
 }
 
@@ -825,6 +996,7 @@ pub fn decode_dark_bucket(bucket: &[u8]) -> Result<DarkWireMessage, CodecError> 
             session_id: r.read_u64()?,
         },
         3 => {
+            let req_seq = r.read_u64()?;
             let session_id = r.read_u64()?;
             let party_id = r.read_u16()?;
             let share_val = if r.read_bool()? {
@@ -833,16 +1005,22 @@ pub fn decode_dark_bucket(bucket: &[u8]) -> Result<DarkWireMessage, CodecError> 
                 None
             };
             DarkWireMessage::MpcShareReply {
+                req_seq,
                 session_id,
                 party_id,
                 share_val,
             }
         }
-        4 => DarkWireMessage::DarkDeadDrop {
-            drop_id: r.read_u64()?,
-            payload: r.read_bytes()?,
-        },
+        4 => {
+            let drop_id = r.read_u64()?;
+            let payload = r.read_bytes()?;
+            if payload.len() > 200 {
+                return Err(CodecError::DarkPayloadTooLarge);
+            }
+            DarkWireMessage::DarkDeadDrop { drop_id, payload }
+        }
         5 => DarkWireMessage::DarkAck {
+            req_seq: r.read_u64()?,
             ok: r.read_bool()?,
             code: r.read_u16()?,
         },
@@ -883,20 +1061,114 @@ mod tests {
         assert_eq!(decode_slh_sig(&mut r), Err(CodecError::InvalidSlhSigLength));
     }
 
-    /// Deterministic in-repo codec mutation fuzzer: random & bit-mutated inputs MUST NEVER panic.
+    /// Deterministic in-repo codec mutation fuzzer covering deep decode paths
+    /// (`SubmitCell` + `XmssAccountSig`, 17 KB `GossipAttestation`, `SyncFetchBatchResp`,
+    /// `SyncIdsResp`, and `DarkWireMessage`): random, truncated & bit-mutated inputs MUST NEVER panic.
     #[test]
     fn codec_fuzzer_random_and_mutated_inputs_never_panic() {
-        let mut rng = ShakeRng::from_seed(b"vc-codec-fuzzer-v5");
-        let valid_pub = encode_public_msg(&PublicWireMessage::DryRunResp {
-            ok: true,
-            reason: "ok".into(),
-        });
-        let valid_dark = encode_dark_bucket(&DarkWireMessage::MpcShareStore {
-            session_id: 42,
-            party_id: 2,
-            share_val: Fp::new(999_999),
-        })
-        .unwrap();
+        let mut rng = ShakeRng::from_seed(b"vc-codec-fuzzer-v51");
+        let fake_cell = CausalCell {
+            network_id: Hash256([0x11; 32]),
+            cell_id: Hash512([0x22; 64]),
+            past_cone: vec![Hash512([0x33; 64])],
+            continuum_id: Hash512([0x44; 64]),
+            epoch: 7,
+            tree_epoch: 0,
+            payload: CausalPayload::NoteTransfer {
+                input_note_id: Hash512([0x55; 64]),
+                input_value: 1000,
+                input_salt: [0x66; 32],
+                outputs: vec![NoteOutput {
+                    commitment: Hash512([0x77; 64]),
+                    public_value: 1000,
+                }],
+            },
+            account_sig: XmssAccountSig {
+                leaf_idx: 3,
+                randomizer: [0x88; N],
+                wots_sig: [[0x99; N]; WOTS_LEN],
+                auth_path: vec![[0xAA; N]; 10],
+            },
+            spam_nonce: 42,
+        };
+        let fake_att = BatchInclusionProof {
+            cell_id: fake_cell.cell_id,
+            leaf_index: 1,
+            merkle_siblings: vec![Hash256([0xBB; 32]); 2],
+            batch: ValidatorBatchSig {
+                header: ValidatorBatchHeader {
+                    network_id: Hash256([0x11; 32]),
+                    validator_set_version: 1,
+                    validator_id: 2,
+                    batch_seq: 9,
+                    merkle_root: Hash256([0xCC; 32]),
+                    count: 3,
+                    attested_unix_ms: 1_700_000_000_000,
+                    info_note_state_root: Hash256([0xDD; 32]),
+                },
+                slh_sig: SlhSignature(vec![0xEE; SLH_SIG_BYTES]),
+            },
+        };
+        let fake_qc = QuorumCert {
+            cell_id: fake_cell.cell_id,
+            attestations: vec![fake_att.clone()],
+        };
+
+        let corpus_pub = vec![
+            encode_public_msg(&PublicWireMessage::SubmitCell(fake_cell.clone())),
+            encode_public_msg(&PublicWireMessage::GossipAttestation(fake_att)),
+            encode_public_msg(&PublicWireMessage::SyncFetchBatchResp {
+                entries: vec![(fake_cell, fake_qc)],
+            }),
+            encode_public_msg(&PublicWireMessage::SyncIdsResp {
+                total_finalized: 2,
+                cell_ids: vec![Hash512([0x12; 64]), Hash512([0x34; 64])],
+            }),
+            encode_public_msg(&PublicWireMessage::StatusResp {
+                network_id: Hash256([0x11; 32]),
+                sector_id: 0,
+                sector_name: "Tokyo".into(),
+                cell_count: 100,
+                finalized_count: 100,
+                frontier: vec![Hash512([0x55; 64])],
+                frontier_total_count: 5000,
+                frontier_digest: Hash256([0x77; 32]),
+                note_state_root: Hash256([0x99; 32]),
+                sector_pk: SlhPublicKey::from_bytes(&[0x33; 32]),
+            }),
+            encode_public_msg(&PublicWireMessage::ContinuumStatusResp {
+                exists: true,
+                expected_epoch: 5,
+                tree_epoch: 2,
+                last_finalized_leaf: Some(11),
+            }),
+        ];
+        // Verify roundtrip on every corpus seed first!
+        for seed in &corpus_pub {
+            assert!(decode_public_msg(seed).is_ok());
+        }
+
+        let corpus_dark = vec![
+            encode_dark_bucket(&DarkWireMessage::MpcShareStore {
+                session_id: 42,
+                party_id: 2,
+                share_val: Fp::new(999_999),
+            })
+            .unwrap(),
+            encode_dark_bucket(&DarkWireMessage::MpcShareReply {
+                req_seq: 7,
+                session_id: 42,
+                party_id: 2,
+                share_val: Some(Fp::new(12345)),
+            })
+            .unwrap(),
+            encode_dark_bucket(&DarkWireMessage::DarkAck {
+                req_seq: 7,
+                ok: true,
+                code: 200,
+            })
+            .unwrap(),
+        ];
 
         for iter in 0..2000usize {
             let len = rng.next_usize(300);
@@ -904,18 +1176,43 @@ mod tests {
             rng.fill_bytes(&mut buf);
             let _ = decode_public_msg(&buf);
 
-            // Mutate valid public message
-            let mut mp = valid_pub.clone();
-            if !mp.is_empty() {
-                let idx = rng.next_usize(mp.len());
-                mp[idx] ^= 1u8 << (iter % 8);
-                let _ = decode_public_msg(&mp);
+            // Multi-strategy mutation: single-bit, multi-byte overwrite, boundary u32 lengths,
+            // slice deletion, insertion, and truncation on deep public wire messages!
+            let mut mp = corpus_pub[iter % corpus_pub.len()].clone();
+            match iter % 5 {
+                0 => {
+                    let idx = rng.next_usize(mp.len());
+                    mp[idx] ^= 1u8 << (iter % 8);
+                }
+                1 => {
+                    let start = rng.next_usize(mp.len());
+                    let span = (1 + rng.next_usize(16)).min(mp.len() - start);
+                    rng.fill_bytes(&mut mp[start..start + span]);
+                }
+                2 if mp.len() >= 4 => {
+                    // Boundary u32 injection (0, 4097, 65536, u32::MAX)
+                    let vals = [0u32, 4097, 65536, u32::MAX];
+                    let v = vals[(iter / 5) % vals.len()].to_le_bytes();
+                    let pos = rng.next_usize(mp.len() - 3);
+                    mp[pos..pos + 4].copy_from_slice(&v);
+                }
+                3 if mp.len() > 8 => {
+                    let start = rng.next_usize(mp.len() - 4);
+                    let del = 1 + rng.next_usize((mp.len() - start).min(24));
+                    mp.drain(start..start + del);
+                }
+                _ => {
+                    let cut = rng.next_usize(mp.len());
+                    mp.truncate(cut);
+                }
             }
+            let _ = decode_public_msg(&mp);
 
-            // Mutate valid dark bucket
-            let mut md = valid_dark;
-            let idx = rng.next_usize(md.len());
-            md[idx] ^= 1u8 << (iter % 8);
+            // Multi-byte mutation on valid dark bucket
+            let mut md = corpus_dark[iter % corpus_dark.len()];
+            let start = rng.next_usize(md.len());
+            let span = (1 + rng.next_usize(8)).min(md.len() - start);
+            rng.fill_bytes(&mut md[start..start + span]);
             let _ = decode_dark_bucket(&md);
 
             // Pure random 240B dark bucket

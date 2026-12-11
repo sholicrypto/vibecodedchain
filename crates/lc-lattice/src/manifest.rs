@@ -2,8 +2,9 @@
 //!
 //! Uses exact NIST FIPS 205 `SLH-DSA-SHAKE-128f` validator keys (`SlhPublicKey`, 32 bytes).
 //! Rules:
-//! - `network_id` is ALWAYS derived as `SHA3-256("VC-NETWORK-MANIFEST-V5" || canonical_bytes)`.
-//! - Rejects any manifest where `2 * quorum_threshold <= validators.len()`.
+//! - `network_id` is ALWAYS derived as domain-separated `SHAKE256("VC-NETWORK-MANIFEST-V5" || canonical_bytes)` (256 bits).
+//! - Rejects any manifest violating Byzantine quorum safety: requires strictly **`3 * q > 2 * n`**
+//!   (rejects `3/5` and `2/3` where `f = 0`; accepts `4/5`, `3/4`, `2/2`, `1/1`).
 //! - `max_supply_cap` strictly INCLUDES all `genesis_allocations`.
 
 use crate::cell::{DEFAULT_ANTISPAM_BITS, DEFAULT_GENESIS_ANTISPAM_BITS, NoteOutput};
@@ -18,6 +19,7 @@ pub const V05_VALIDATOR_SET_VERSION: u32 = 1;
 pub enum ManifestError {
     EmptyValidators,
     DuplicateSectorId(u16),
+    DuplicateValidatorPublicKey(u16),
     InvalidQuorumThreshold { q: usize, n: usize },
     ZeroValueGenesisNote,
     SupplyOverflow,
@@ -78,13 +80,17 @@ impl NetworkManifest {
             return Err(ManifestError::EmptyValidators);
         }
         let q = self.quorum_threshold;
-        if q == 0 || q > n || 2 * q <= n {
+        if q == 0 || q > n || 3 * q <= 2 * n {
             return Err(ManifestError::InvalidQuorumThreshold { q, n });
         }
         let mut seen = HashSet::with_capacity(n);
+        let mut seen_pks = HashSet::with_capacity(n);
         for v in &self.validators {
             if !seen.insert(v.sector_id) {
                 return Err(ManifestError::DuplicateSectorId(v.sector_id));
+            }
+            if !seen_pks.insert(v.pk.to_bytes()) {
+                return Err(ManifestError::DuplicateValidatorPublicKey(v.sector_id));
             }
         }
         let mut genesis_sum = 0u64;
@@ -180,8 +186,17 @@ impl NetworkManifest {
             return Err(ManifestError::InvalidEncoding("too many validators"));
         }
         let mut validators = Vec::with_capacity(v_cnt);
+        let mut prev_sector_id: Option<u16> = None;
         for _ in 0..v_cnt {
             let sector_id = read_u16(bytes, &mut pos)?;
+            if let Some(prev) = prev_sector_id {
+                if sector_id <= prev {
+                    return Err(ManifestError::InvalidEncoding(
+                        "validators must be strictly sorted by sector_id",
+                    ));
+                }
+            }
+            prev_sector_id = Some(sector_id);
             let name = read_str(bytes, &mut pos)?;
             let pk_bytes: [u8; SLH_PK_BYTES] = take(bytes, &mut pos, SLH_PK_BYTES)?
                 .try_into()

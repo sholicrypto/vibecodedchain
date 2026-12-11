@@ -1,11 +1,11 @@
-//! Vibecoded Chain v0.5 — Post-Quantum FIPS 205 Hash-Based Ledger & Dark IT-MPC Vault.
+//! Vibecoded Chain v0.5.1 — Post-Quantum FIPS 205 Hash-Based Ledger & Dark IT-MPC Vault.
 //!
 //! 0 external crates | 0 browsers | 0 HTTP | 0 JSON | 0 TLS | 0 elliptic curves/lattices.
 //!
 //! Architecture:
 //!   Plane 1 (Public Minicrypt P2P Gossip, 0 OTP burned):
 //!     - NIST FIPS 205 `SLH-DSA-SHAKE-128f` validator signatures + XMSS (`h=10`) account trees.
-//!     - Manifest-bound (`network_id = SHA3-256(manifest)`), fixed validator set (`2q > n`).
+//!     - Manifest-bound (`network_id = SHAKE256(manifest)`), fixed validator set (`3q > 2n`).
 //!     - Transparent Post-Quantum Hash Notes keyed by unique `note_id = SHA3-512(cell_id || idx)`.
 //!   Plane 2 (Dark Fixed 256B OTP Buckets):
 //!     - 5-Node Byzantine-Checked IT-MPC Vault & Durable Cold-Root Custody (`mpc_shares.vcdb`).
@@ -16,14 +16,14 @@ use lc_lattice::cell::{
 };
 use lc_lattice::consensus::LatticeError;
 use lc_lattice::continuum::HashRatchetContinuum;
-use lc_lattice::manifest::{MintAuthority, NetworkManifest};
+use lc_lattice::manifest::{MintAuthority, NetworkManifest, ValidatorEntry};
 use lc_lattice::network::PlanetaryConstellation;
 use lc_minicrypt::entropy::{OsEntropy, ShakeRng};
-use lc_minicrypt::field::{Fp, lagrange_eval};
+use lc_minicrypt::field::{Fp, GOLDILOCKS_MODULUS, lagrange_eval};
 use lc_minicrypt::keccak::{Hash256, Hash512, sha3_512, shake256};
 use lc_minicrypt::slh_dsa::{
-    ACCOUNT_XMSS_DEFAULT_HEIGHT, N, SlhSecretKey, slh_verify_pure, xmss_account_build_cache,
-    xmss_account_sign_with_cache, xmss_account_verify, XmssAccountRoot,
+    ACCOUNT_XMSS_DEFAULT_HEIGHT, N, SLH_PK_BYTES, SlhPublicKey, SlhSecretKey, slh_verify_pure,
+    xmss_account_build_cache, xmss_account_sign_with_cache, xmss_account_verify, XmssAccountRoot,
 };
 use lc_minicrypt::stark::{
     ExecutionTrace, LOG_LDE_LEN, TRACE_LEN, TransferWitness, stark_prove, stark_verify,
@@ -40,17 +40,19 @@ use lc_spacetime::qvault::{DecentralizedQuantumVault, VaultError};
 use lc_spacetime::relativistic::{
     PlanetarySectors, RelativisticCommitTranscript, RelativisticError,
 };
-use lc_wire::codec::{
-    BinReader, BinWriter, CodecError, PublicWireMessage, decode_slh_sig, encode_public_msg,
+use lc_wire::codec::{BinReader, BinWriter, CodecError, PublicWireMessage, decode_slh_sig};
+use lc_wire::p2p::{
+    DarkLinkPads, LiveLocalCluster, RunningNode, read_public_packet, write_public_packet,
 };
-use lc_wire::p2p::{DarkLinkPads, LiveLocalCluster, RunningNode};
 use lc_wire::store::{
     DEFAULT_VALIDATOR_MAX_SIGNATURES, DiskOtpPad, ValidatorSigner, clear_pending_cell,
-    load_hot_continuum_capsule, load_pending_cell, save_hot_continuum_capsule, save_pending_cell,
+    clear_pending_rollover_tree, load_hot_continuum_capsule, load_pending_cell,
+    load_pending_rollover_tree, load_wallet_notes, save_hot_continuum_capsule, save_pending_cell,
+    save_pending_rollover_tree, save_wallet_notes,
 };
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -63,20 +65,301 @@ fn prompt(label: &str) -> String {
     s.trim().to_string()
 }
 
-/// Reserve-before-sign + fsync + pending-cell outbox builder for XMSS accounts (K4 / P4).
+/// Derives a continuum-scoped Dark MPC session ID (`>= 2^63`) for cold-root chunk `idx` (`W4`),
+/// preventing a new operator from ever colliding with or overwriting another continuum's cold shares!
+fn cold_root_session_id(cid: &Hash512, idx: u64) -> u64 {
+    let base = u64::from_le_bytes(cid.0[0..8].try_into().unwrap()) | (1u64 << 63);
+    base.wrapping_add(idx)
+}
+
+/// Finalizes a pending cell if it already reached finality on the cluster (`H-NEW-3` / `W2`).
+/// Strictly idempotent: `install_new_tree_at_epoch` only advances when `tree_epoch < new_tree_epoch`,
+/// and normal `epoch` sets `max(pending.epoch + 1)` so a crash NEVER double-increments `epoch`!
+fn finalize_pending_in_wallet(
+    continuum: &mut HashRatchetContinuum,
+    capsule_path: &Path,
+    pending_path: &Path,
+    pending_tree_path: &Path,
+    pending: &CausalCell,
+) -> Result<(), String> {
+    if matches!(
+        pending.payload,
+        CausalPayload::TreeRollover { .. } | CausalPayload::ColdRootRecovery { .. }
+    ) {
+        if let Ok(Some((tree, init_leaf, post_epoch))) = load_pending_rollover_tree(pending_tree_path)
+        {
+            if continuum.tree_epoch < tree.new_tree_epoch {
+                continuum.install_new_tree_at_epoch(tree, init_leaf, post_epoch);
+            }
+        } else {
+            continuum.epoch = continuum.epoch.max(pending.epoch + 1);
+        }
+        let _ = clear_pending_rollover_tree(pending_tree_path);
+    } else {
+        continuum.epoch = continuum.epoch.max(pending.epoch + 1);
+    }
+    save_hot_continuum_capsule(capsule_path, continuum)
+        .map_err(|e| format!("capsule post-commit save: {e}"))?;
+    let _ = clear_pending_cell(pending_path);
+    Ok(())
+}
+
+/// Prunes phantom or already-spent note receipts from `wallet_notes.vcdb` (for example, after a
+/// crash between persisting `wallet_notes.vcdb` and `pending_cell.vcbin`, or after a quorum-rejected
+/// pending cell is discarded). Keeps any receipt that is either live on `>= n - q + 1` nodes OR
+/// corresponds to an output of an active `pending_cell.vcbin` still awaiting finality.
+fn prune_phantom_notes(
+    cluster: &LiveLocalCluster,
+    notes: &mut Vec<NoteReceipt>,
+    pending_path: &Path,
+    notes_path: &Path,
+) {
+    if notes.is_empty() {
+        return;
+    }
+    let mut pending_out_ids: Vec<Hash512> = Vec::new();
+    if let Ok(Some(p)) = load_pending_cell(pending_path) {
+        match &p.payload {
+            CausalPayload::NoteMint { .. } => {
+                pending_out_ids.push(NoteOutput::derive_note_id(&p.cell_id, 0));
+            }
+            CausalPayload::NoteTransfer { outputs, .. } => {
+                for idx in 0..outputs.len() {
+                    pending_out_ids.push(NoteOutput::derive_note_id(&p.cell_id, idx as u32));
+                }
+            }
+            _ => {}
+        }
+    }
+    let n = cluster.manifest.validators.len();
+    let q = cluster.manifest.quorum_threshold;
+    let min_agree = n.saturating_sub(q).saturating_add(1).max(1);
+    let before = notes.len();
+    notes.retain(|rec| {
+        if pending_out_ids.contains(&rec.note_id) {
+            return true;
+        }
+        let live_cnt = cluster
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.public_state
+                    .lock()
+                    .unwrap()
+                    .lattice
+                    .live_notes
+                    .contains_key(&rec.note_id)
+            })
+            .count();
+        live_cnt >= min_agree
+    });
+    if notes.len() != before {
+        persist_notes(notes_path, notes);
+    }
+}
+
+/// Checks if a cluster directory already has committed (`lattice.vclog`) or staged (`consensus.vcwal`)
+/// chain history beyond the 8-byte file magic headers.
+fn dir_has_committed_or_staged_chain_state(data_dir: &Path) -> bool {
+    for i in 0..16 {
+        let sdir = data_dir.join(format!("sector-{i}"));
+        if !sdir.exists() {
+            continue;
+        }
+        let log_len = fs::metadata(sdir.join("lattice.vclog"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let wal_len = fs::metadata(sdir.join("consensus.vcwal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if log_len > 8 || wal_len > 8 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cleans incomplete bootstrap artifacts left behind when the very first launch was killed (`kill -9`)
+/// before any cell was staged/finalized and before `operator.vckey` was written.
+fn cleanup_incomplete_first_boot(data_dir: &Path) {
+    for rel in [
+        "manifest.vcman",
+        "pending_cell.vcbin",
+        "pending_tree.vcsec",
+        "wallet_notes.vcdb",
+        ".cluster.vclock",
+    ] {
+        let _ = fs::remove_file(data_dir.join(rel));
+    }
+    let _ = fs::remove_dir_all(data_dir.join("dark-pads"));
+    for i in 0..16 {
+        let sdir = data_dir.join(format!("sector-{i}"));
+        if sdir.exists() {
+            let _ = fs::remove_dir_all(sdir);
+        }
+    }
+}
+
+/// Reconciles an on-disk `pending_cell.vcbin` safely (`H8` / `H-NEW-3` / `N4`):
+/// - If already durably finalized -> advances wallet state and clears pending.
+/// - If `>= q` validators definitively reject it in dry-run (and it is not finalized) -> clears the
+///   unviable invalid cell so a crash between `save_pending_cell` and `dry_run_check_quorum` NEVER
+///   permanently bricks the wallet!
+/// - Otherwise retries exact signed bytes via P2P gossip (preserving pending on timeout/transport err).
+///
+/// Returns `Ok(true)` if a pending cell finalized and updated wallet state, `Ok(false)` if no viable
+/// pending cell remains (clear to proceed), or `Err(reason)` if a viable pending cell is still pending.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_pending_cell(
+    cluster: &mut LiveLocalCluster,
+    continuum: &mut HashRatchetContinuum,
+    capsule_path: &Path,
+    pending_path: &Path,
+    pending_tree_path: &Path,
+    notes: &mut Vec<NoteReceipt>,
+    notes_path: &Path,
+) -> Result<bool, String> {
+    let prev = match load_pending_cell(pending_path) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(format!("corrupt pending_cell.vcbin: {e}")),
+    };
+
+    let already_fin = cluster
+        .nodes
+        .iter()
+        .any(|n| n.is_durably_finalized(&prev.cell_id));
+    if already_fin {
+        finalize_pending_in_wallet(
+            continuum,
+            capsule_path,
+            pending_path,
+            pending_tree_path,
+            &prev,
+        )?;
+        prune_phantom_notes(cluster, notes, pending_path, notes_path);
+        return Ok(true);
+    }
+
+    // Quorum dry-run check BEFORE retrying: if `>= q` validators definitively reject this unfinalized
+    // cell, it can mathematically NEVER reach a QuorumCert, so clearing it is safe and prevents
+    // permanent wallet lockup after a crash between `save_pending_cell` and dry-run completion!
+    if let Err((true, reason)) = cluster.dry_run_check_quorum(&prev) {
+        let finalized_now = cluster
+            .nodes
+            .iter()
+            .any(|n| n.is_durably_finalized(&prev.cell_id))
+            || reason.contains("DuplicateCell");
+        if finalized_now {
+            finalize_pending_in_wallet(
+                continuum,
+                capsule_path,
+                pending_path,
+                pending_tree_path,
+                &prev,
+            )?;
+            prune_phantom_notes(cluster, notes, pending_path, notes_path);
+            return Ok(true);
+        }
+        let _ = clear_pending_cell(pending_path);
+        let _ = clear_pending_rollover_tree(pending_tree_path);
+        prune_phantom_notes(cluster, notes, pending_path, notes_path);
+        println!(
+            "  Cleared quorum-rejected pending cell {}.. ({reason}).",
+            prev.cell_id.short_hex()
+        );
+        return Ok(false);
+    }
+
+    if prev.epoch >= continuum.epoch {
+        match cluster.submit_via_p2p_gossip(&prev) {
+            Ok(_fin) => {
+                finalize_pending_in_wallet(
+                    continuum,
+                    capsule_path,
+                    pending_path,
+                    pending_tree_path,
+                    &prev,
+                )?;
+                prune_phantom_notes(cluster, notes, pending_path, notes_path);
+                return Ok(true);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "previous pending cell {}.. still unfinalized (kept on disk to prevent equivocation): {e}",
+                    prev.cell_id.short_hex()
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Checks if a pending cell exists and tries to resolve/retry it cleanly (`H8` / `H-NEW-3` / `N4`).
+/// Returns `Ok(())` only when NO unresolved pending cell blocks submitting a new epoch!
+#[allow(clippy::too_many_arguments)]
+fn resolve_existing_pending_cell(
+    cluster: &mut LiveLocalCluster,
+    continuum: &mut HashRatchetContinuum,
+    capsule_path: &Path,
+    pending_path: &Path,
+    pending_tree_path: &Path,
+    notes: &mut Vec<NoteReceipt>,
+    notes_path: &Path,
+) -> Result<(), String> {
+    if reconcile_pending_cell(
+        cluster,
+        continuum,
+        capsule_path,
+        pending_path,
+        pending_tree_path,
+        notes,
+        notes_path,
+    )? {
+        return Err(
+            "previously pending cell finalized and wallet state synced — please re-submit your new action."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Reserve-before-sign + fsync + pending-cell outbox builder for XMSS accounts (`K4` / `H8` / `N6` / `W3`).
+/// Order is strictly:
+///   1) reserve & fsync `next_leaf_idx`
+///   2) sign cell
+///   3) persist output note receipt (`W3`) -> persist `pending_cell.vcbin` (`N6`) BEFORE ANY network send!
+///   4) quorum dry-run check (only clears pending if `>= q` nodes definitively reject!)
+///   5) gossip to cluster; never clears pending on timeout/transport failure!
+#[allow(clippy::too_many_arguments)]
 fn build_and_submit_normal_cell(
     cluster: &mut LiveLocalCluster,
     continuum: &mut HashRatchetContinuum,
     capsule_path: &Path,
     pending_path: &Path,
+    pending_tree_path: &Path,
+    notes: &mut Vec<NoteReceipt>,
+    notes_path: &Path,
+    output_note_salt: Option<(u64, [u8; 32])>,
     payload: CausalPayload,
 ) -> Result<(CausalCell, usize), String> {
+    resolve_existing_pending_cell(
+        cluster,
+        continuum,
+        capsule_path,
+        pending_path,
+        pending_tree_path,
+        notes,
+        notes_path,
+    )?;
+
     let net_id = cluster.manifest.network_id();
-    let past_cone = cluster.fetch_frontier()?;
+    let mut past_cone = cluster.fetch_frontier()?;
+    past_cone.truncate(32); // M1: never exceed 32 parents
     let leaf = continuum
         .reserve_normal_leaf()
         .map_err(|e| format!("account leaf reserve failed: {e:?}"))?;
-    // CRITICAL (P4): fsync reserved `next_leaf_idx` to disk BEFORE computing any signature!
+    // CRITICAL: fsync reserved `next_leaf_idx` to disk BEFORE computing any signature!
     save_hot_continuum_capsule(capsule_path, continuum).map_err(|e| format!("capsule save: {e}"))?;
 
     let pd = payload.digest();
@@ -103,30 +386,66 @@ fn build_and_submit_normal_cell(
     };
     cell.stamp_antispam(cluster.manifest.min_antispam_bits);
 
-    // Dry-run check BEFORE writing/submitting so invalid payloads don't pollute pending outbox
-    cluster.dry_run_check(&cell)?;
-
-    // Persist exact signed bytes BEFORE sending over TCP!
+    // W3 + N6: Persist output note salt FIRST, then persist signed `pending_cell.vcbin`
+    // STRICTLY BEFORE sending a single byte of `cell` onto the network!
+    let mut added_note_id = None;
+    if let Some((val, salt)) = output_note_salt {
+        let nid = NoteOutput::derive_note_id(&cell.cell_id, 0);
+        if !notes.iter().any(|n| n.note_id == nid) {
+            notes.push(NoteReceipt {
+                note_id: nid,
+                value: val,
+                salt,
+            });
+            persist_notes(notes_path, notes);
+            added_note_id = Some(nid);
+        }
+    }
     save_pending_cell(pending_path, &cell).map_err(|e| format!("pending save: {e}"))?;
+
+    // Quorum dry-run: only safe to discard pending if `>= q` validators definitively reject!
+    if let Err((quorum_rejected, reason)) = cluster.dry_run_check_quorum(&cell) {
+        if quorum_rejected {
+            let _ = clear_pending_cell(pending_path);
+            if let Some(nid) = added_note_id {
+                notes.retain(|n| n.note_id != nid);
+                persist_notes(notes_path, notes);
+            }
+            return Err(reason);
+        }
+        return Err(format!(
+            "{reason} (pending cell preserved on disk; < quorum rejections)"
+        ));
+    }
+
     match cluster.submit_via_p2p_gossip(&cell) {
         Ok(fin) => {
-            continuum.mark_epoch_finalized();
+            continuum.epoch = continuum.epoch.max(cell.epoch + 1);
             save_hot_continuum_capsule(capsule_path, continuum)
                 .map_err(|e| format!("capsule post-commit save: {e}"))?;
             let _ = clear_pending_cell(pending_path);
             Ok((cell, fin))
         }
         Err(e) => {
-            let _ = clear_pending_cell(pending_path);
-            Err(e)
+            // H8: NEVER delete `pending_cell.vcbin` on timeout or transport error!
+            // Keep exact bytes on disk so retries never equivocate the epoch.
+            Err(format!("{e} (pending cell preserved on disk for exact-byte retry)"))
         }
+    }
+}
+
+fn persist_notes(path: &Path, notes: &[NoteReceipt]) {
+    let tuples: Vec<(Hash512, u64, [u8; 32])> =
+        notes.iter().map(|n| (n.note_id, n.value, n.salt)).collect();
+    if let Err(e) = save_wallet_notes(path, &tuples) {
+        eprintln!("  WARNING: failed to save {}: {e}", path.display());
     }
 }
 
 /// Interactive Console: Local 5-Node FIPS 205 Manifest-Bound P2P Mesh + Dark IT-MPC Vault.
 fn run_sovereign_console(data_dir: &Path) {
     println!("================================================================================");
-    println!("  VIBECODED CHAIN v0.5 — FIPS 205 P2P LEDGER + XMSS ACCOUNTS + DARK IT-MPC");
+    println!("  VIBECODED CHAIN v0.5.1 — FIPS 205 P2P LEDGER + XMSS ACCOUNTS + DARK IT-MPC");
     println!("  Plane 1: SLH-DSA-SHAKE-128f 4/5 Quorum (0 OTP) | Plane 2: Dark 256B OTP");
     println!("  Zero Browser | Zero HTTP | Zero TLS | Zero Gas | Transparent Hash Notes");
     println!("================================================================================");
@@ -135,6 +454,33 @@ fn run_sovereign_console(data_dir: &Path) {
     let mut rng = ShakeRng::from_os();
     let capsule_path = data_dir.join("operator.vckey");
     let pending_path = data_dir.join("pending_cell.vcbin");
+    let pending_tree_path = data_dir.join("pending_tree.vcsec");
+    let notes_path = data_dir.join("wallet_notes.vcdb");
+
+    // W4: Refuse to create a brand-new operator inside an already-initialized cluster directory
+    // whose `operator.vckey` is missing — prevents silently orphaning/clobbering existing state!
+    // Exception: if a prior very-first boot was killed (`kill -9`) before ANY cell was staged or
+    // finalized (`0` WAL/log records) and before `operator.vckey` was written, safely clean up the
+    // incomplete bootstrap files so the folder is not left permanently unusable.
+    if !capsule_path.exists()
+        && (data_dir.join("manifest.vcman").exists() || data_dir.join("sector-0").exists())
+    {
+        if dir_has_committed_or_staged_chain_state(data_dir) {
+            eprintln!(
+                "ERROR: `{}` already contains an initialized chain, but `{}` is missing.",
+                data_dir.display(),
+                capsule_path.display()
+            );
+            eprintln!("Restore your operator.vckey backup (then run [7]->c ColdRootRecovery) or pass a fresh `--dir`.");
+            std::process::exit(1);
+        } else {
+            eprintln!(
+                "  Detected interrupted first-time initialization in `{}` (0 staged/finalized cells); cleaning incomplete files...",
+                data_dir.display()
+            );
+            cleanup_incomplete_first_boot(data_dir);
+        }
+    }
 
     let mut fresh_operator = if !capsule_path.exists() {
         Some(HashRatchetContinuum::create_with_height(
@@ -150,13 +496,50 @@ fn run_sovereign_console(data_dir: &Path) {
         max_supply_cap: 1_000_000,
     });
 
-    let mut cluster =
-        LiveLocalCluster::spawn_with_config(data_dir, 256 * 1024, Vec::new(), mint_auth, 12, 12)
-            .expect("failed to boot 5-node P2P cluster");
+    let mut cluster = match LiveLocalCluster::spawn_with_config(
+        data_dir,
+        256 * 1024,
+        Vec::new(),
+        mint_auth,
+        12,
+        12,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: failed to boot 5-node P2P cluster: {e}");
+            std::process::exit(1);
+        }
+    };
+    // N5: Flush any persisted pending Dark Plane frames from a previous crash before new calls!
+    cluster.flush_all_pending_dark();
     let net_id = cluster.manifest.network_id();
 
+    let mut my_notes: Vec<NoteReceipt> = match load_wallet_notes(&notes_path) {
+        Ok(list) => list
+            .into_iter()
+            .map(|(note_id, value, salt)| NoteReceipt {
+                note_id,
+                value,
+                salt,
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "  WARNING: failed to load {} ({e}); starting with empty note list",
+                notes_path.display()
+            );
+            Vec::new()
+        }
+    };
+
     let mut continuum = if let Some(mut c) = fresh_operator.take() {
-        let frontier = cluster.fetch_frontier().expect("status over Plane 1");
+        let frontier = match cluster.fetch_frontier() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("ERROR: status over Plane 1 failed: {e}");
+                std::process::exit(1);
+            }
+        };
         let auth =
             CausalCell::cold_root_message(&net_id, &c.continuum_id, 0, 0, &c.active_root);
         let cold_sig = c.sign_cold_root(&auth, &mut rng);
@@ -167,14 +550,18 @@ fn run_sovereign_console(data_dir: &Path) {
         let mut cold_burned = 0usize;
         for (idx, chunk) in cold_chunks.into_iter().enumerate() {
             let shares = shamir_share(chunk, 5, 2, &mut OsEntropy);
-            cold_burned += cluster
-                .store_mpc_shares_dark(0xC01D_0000 + idx as u64, &shares)
-                .unwrap();
+            let sid = cold_root_session_id(&c.continuum_id, idx as u64);
+            match cluster.store_mpc_shares_dark(sid, &shares) {
+                Ok(b) => cold_burned += b,
+                Err(e) => {
+                    eprintln!("ERROR: failed to shatter cold root chunk #{idx} over Dark Plane: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
 
         let leaf = c.reserve_normal_leaf().unwrap();
         assert_eq!(leaf, 0);
-        save_hot_continuum_capsule(&capsule_path, &c).unwrap();
         let payload = CausalPayload::ContinuumGenesis {
             label,
             cold_pk,
@@ -203,10 +590,27 @@ fn run_sovereign_console(data_dir: &Path) {
             spam_nonce: 0,
         };
         cell.stamp_antispam(cluster.manifest.genesis_antispam_bits);
-        save_pending_cell(&pending_path, &cell).unwrap();
-        let fin_nodes = cluster.submit_via_p2p_gossip(&cell).unwrap();
-        c.mark_epoch_finalized();
-        save_hot_continuum_capsule(&capsule_path, &c).unwrap();
+        // Save pending genesis cell BEFORE saving hot capsule so crash recovery can always retry!
+        if let Err(e) = save_pending_cell(&pending_path, &cell) {
+            eprintln!("ERROR: save pending genesis cell: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = save_hot_continuum_capsule(&capsule_path, &c) {
+            eprintln!("ERROR: save hot capsule: {e}");
+            std::process::exit(1);
+        }
+        let fin_nodes = match cluster.submit_via_p2p_gossip(&cell) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("ERROR: genesis submission failed (preserved in pending_cell.vcbin): {e}");
+                std::process::exit(1);
+            }
+        };
+        c.epoch = c.epoch.max(1);
+        if let Err(e) = save_hot_continuum_capsule(&capsule_path, &c) {
+            eprintln!("ERROR: post-genesis hot capsule save: {e}");
+            std::process::exit(1);
+        }
         let _ = clear_pending_cell(&pending_path);
 
         println!(
@@ -221,34 +625,49 @@ fn run_sovereign_console(data_dir: &Path) {
     } else {
         let mut c =
             load_hot_continuum_capsule(&capsule_path).expect("failed to load hot operator.vckey");
-        // Retry any unfinalized pending cell using the exact same signed bytes!
-        if let Ok(Some(pending)) = load_pending_cell(&pending_path) {
-            if cluster.nodes[0]
-                .public_state
-                .lock()
-                .unwrap()
-                .lattice
-                .is_finalized(&pending.cell_id)
-            {
-                let _ = clear_pending_cell(&pending_path);
-            } else {
+        // Reconcile any persisted pending cell (finalize / discard quorum-rejected / retry exact bytes)!
+        match reconcile_pending_cell(
+            &mut cluster,
+            &mut c,
+            &capsule_path,
+            &pending_path,
+            &pending_tree_path,
+            &mut my_notes,
+            &notes_path,
+        ) {
+            Ok(true) => println!("  Synced previously pending cell on startup."),
+            Ok(false) => {}
+            Err(e) => eprintln!("  WARNING: startup pending-cell check: {e}"),
+        }
+        // Prune any phantom/already-spent note receipts left by a crash before `pending_cell.vcbin` save!
+        prune_phantom_notes(&cluster, &mut my_notes, &pending_path, &notes_path);
+        // W1: Detect backup restore behind on-chain state and advise immediate ColdRootRecovery!
+        if let Ok((true, onchain_ep, onchain_tree, _)) =
+            cluster.fetch_continuum_status(&c.continuum_id)
+        {
+            if onchain_ep > c.epoch || onchain_tree > c.tree_epoch {
                 println!(
-                    "  Retrying pending signed cell {}.. from previous session...",
-                    pending.cell_id.short_hex()
+                    "  WARNING: Local operator.vckey (ep={}, tree#{}) is behind on-chain state (ep={}, tree#{}).",
+                    c.epoch, c.tree_epoch, onchain_ep, onchain_tree
                 );
-                if cluster.submit_via_p2p_gossip(&pending).is_ok() {
-                    c.mark_epoch_finalized();
-                    let _ = save_hot_continuum_capsule(&capsule_path, &c);
-                    let _ = clear_pending_cell(&pending_path);
-                }
+                println!("  If you restored from backup, run [7] -> c (ColdRootRecovery) before signing normal cells!");
             }
         }
         c
     };
 
-    let mut my_notes: Vec<NoteReceipt> = Vec::new();
     let mut last_xfer_cell: Option<CausalCell> = None;
-    let mut mpc_session_seq: u64 = 1;
+    let mut mpc_session_seq: u64 = cluster.nodes[0]
+        .dark_state
+        .lock()
+        .unwrap()
+        .my_mpc_shares
+        .keys()
+        .copied()
+        .filter(|&k| k < (1u64 << 63))
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(1);
 
     loop {
         let g0 = cluster.nodes[0].public_state.lock().unwrap();
@@ -286,9 +705,10 @@ fn run_sovereign_console(data_dir: &Path) {
         println!("  [2] Transparent Post-Quantum Notes (Mint / Transfer / Receipt / Replay)");
         println!("  [3] Dark 5-Node IT-MPC Vault (fixed 256B OTP + Byzantine liar detection)");
         println!("  [4] Inspect Live Lattice, QuorumCerts, NoteRoot & Dark OTP Fuel");
-        println!("  [5] Forge Raw OS-Entropy Directed .vcpad Pair for a remote peer");
+        println!("  [5] Forge Raw OS-Entropy Directed .vcpad Pairs (c2s + s2c) for a remote peer");
         println!("  [6] Run Quarantined Physics & STARK Lab + Adversarial Regression Suite");
-        println!("  [0] Quit (state, manifest, XMSS cache & QuorumCerts persisted on disk)");
+        println!("  [7] Account Key Management (Planned TreeRollover / ColdRootRecovery)");
+        println!("  [0] Quit (state, manifest, notes, XMSS cache & QuorumCerts persisted on disk)");
 
         match prompt("\n> ").as_str() {
             "1" => {
@@ -318,6 +738,10 @@ fn run_sovereign_console(data_dir: &Path) {
                     &mut continuum,
                     &capsule_path,
                     &pending_path,
+                    &pending_tree_path,
+                    &mut my_notes,
+                    &notes_path,
+                    None,
                     CausalPayload::CausalSeal {
                         content_hash,
                         context_tag,
@@ -344,26 +768,32 @@ fn run_sovereign_console(data_dir: &Path) {
                             &mut continuum,
                             &capsule_path,
                             &pending_path,
+                            &pending_tree_path,
+                            &mut my_notes,
+                            &notes_path,
+                            Some((v, salt)),
                             CausalPayload::NoteMint { output: nc },
                         ) {
                             Ok((cell, fin)) => {
                                 let nid = NoteOutput::derive_note_id(&cell.cell_id, 0);
-                                my_notes.push(NoteReceipt {
+                                let rec = NoteReceipt {
                                     note_id: nid,
                                     value: v,
                                     salt,
-                                });
+                                };
                                 println!(
                                     "  MINTED Note id={}.. (val={v}) -> {fin}/5 QuorumCert (0 OTP)!",
                                     nid.short_hex()
                                 );
+                                println!("  Receipt (persisted in wallet_notes.vcdb): {}", rec.to_hex());
                             }
                             Err(e) => println!("  REJECTED: {e}"),
                         }
                     }
                     "t" => {
+                        prune_phantom_notes(&cluster, &mut my_notes, &pending_path, &notes_path);
                         let Some(held) = my_notes.last().copied() else {
-                            println!("  No held note yet — mint [m] or import receipt [r] first.");
+                            println!("  No live held note yet — mint [m] or import receipt [r] first.");
                             continue;
                         };
                         let out_salt = rng.random_array::<32>();
@@ -374,6 +804,10 @@ fn run_sovereign_console(data_dir: &Path) {
                             &mut continuum,
                             &capsule_path,
                             &pending_path,
+                            &pending_tree_path,
+                            &mut my_notes,
+                            &notes_path,
+                            Some((held.value, out_salt)),
                             CausalPayload::NoteTransfer {
                                 input_note_id: held.note_id,
                                 input_value: held.value,
@@ -382,14 +816,14 @@ fn run_sovereign_console(data_dir: &Path) {
                             },
                         ) {
                             Ok((cell, fin)) => {
-                                my_notes.pop();
+                                my_notes.retain(|n| n.note_id != held.note_id);
+                                persist_notes(&notes_path, &my_notes);
                                 let new_nid = NoteOutput::derive_note_id(&cell.cell_id, 0);
                                 let new_receipt = NoteReceipt {
                                     note_id: new_nid,
                                     value: held.value,
                                     salt: out_salt,
                                 };
-                                my_notes.push(new_receipt);
                                 last_xfer_cell = Some(cell);
                                 println!(
                                     "  TRANSFERRED Note {}.. -> fresh Note {}.. ({fin}/5 QuorumCert!)",
@@ -411,6 +845,7 @@ fn run_sovereign_console(data_dir: &Path) {
                                     rec.value
                                 );
                                 my_notes.push(rec);
+                                persist_notes(&notes_path, &my_notes);
                             }
                             Err(e) => println!("  Invalid receipt: {e}"),
                         }
@@ -512,18 +947,44 @@ fn run_sovereign_console(data_dir: &Path) {
                 }
             }
             "5" => {
-                let name = prompt("  Peer name (e.g. vps-frankfurt): ");
-                let kb: usize = prompt("  Raw OS-entropy pad size in KB (e.g. 256): ")
-                    .parse()
-                    .unwrap_or(256);
+                let raw_name = prompt("  Peer name (alphanumeric/-/_ only, e.g. vps-frankfurt): ");
+                let name: String = raw_name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if name.is_empty() {
+                    println!("  Invalid peer name.");
+                    continue;
+                }
+                let kb_str = prompt("  Raw OS-entropy pad size per direction in KB (e.g. 256): ");
+                let Ok(kb) = kb_str.parse::<usize>() else {
+                    println!("  Invalid KB number.");
+                    continue;
+                };
+                let Some(pad_bytes) = kb.checked_mul(1024) else {
+                    println!("  Pad size overflow.");
+                    continue;
+                };
+                if kb == 0 {
+                    println!("  Size must be >= 1 KB.");
+                    continue;
+                }
                 let out_dir = data_dir.join("forged-pads");
-                let tx = out_dir.join(format!("{name}_tx.vcpad"));
-                let rx = out_dir.join(format!("{name}_rx.vcpad"));
-                match DiskOtpPad::forge_directed_pair(&tx, &rx, kb * 1024) {
+                let c2s_tx = out_dir.join(format!("{name}_c2s_tx.vcpad"));
+                let c2s_rx = out_dir.join(format!("{name}_c2s_rx.vcpad"));
+                let s2c_tx = out_dir.join(format!("{name}_s2c_tx.vcpad"));
+                let s2c_rx = out_dir.join(format!("{name}_s2c_rx.vcpad"));
+                if [&c2s_tx, &c2s_rx, &s2c_tx, &s2c_rx].iter().any(|p| p.exists()) {
+                    println!("  Refusing to overwrite existing .vcpad files for `{name}`.");
+                    continue;
+                }
+                match DiskOtpPad::forge_directed_pair(&c2s_tx, &c2s_rx, pad_bytes)
+                    .and_then(|()| DiskOtpPad::forge_directed_pair(&s2c_tx, &s2c_rx, pad_bytes))
+                {
                     Ok(()) => {
-                        println!("  Forged {kb} KB OS-entropy directed OTP pair (0o600):");
-                        println!("    TX (keep locally) : {}", tx.display());
-                        println!("    RX (give offline) : {}", rx.display());
+                        println!("  Forged TWO independent {kb} KB OS-entropy directed OTP pairs (0o600):");
+                        println!("    Client TX / Server RX : {} | {}", c2s_tx.display(), c2s_rx.display());
+                        println!("    Server TX / Client RX : {} | {}", s2c_tx.display(), s2c_rx.display());
                     }
                     Err(e) => println!("  Forge failed: {e}"),
                 }
@@ -532,6 +993,229 @@ fn run_sovereign_console(data_dir: &Path) {
                 run_physics_lab();
                 run_redteam();
             }
+            "7" => {
+                // H-NEW-3: Refuse rollover/recovery while a pending cell exists (prevents equivocation!)
+                if let Err(e) = resolve_existing_pending_cell(
+                    &mut cluster,
+                    &mut continuum,
+                    &capsule_path,
+                    &pending_path,
+                    &pending_tree_path,
+                    &mut my_notes,
+                    &notes_path,
+                ) {
+                    println!("  {e}");
+                    continue;
+                }
+                println!("  [r] Planned TreeRollover (reserved leaf) | [c] ColdRootRecovery (Dark MPC)");
+                match prompt("  Choice (r/c): ").as_str() {
+                    "r" => {
+                        let prepared = continuum
+                            .prepare_next_tree(ACCOUNT_XMSS_DEFAULT_HEIGHT, &mut rng)
+                            .expect("prepare next XMSS tree");
+                        let leaf = match continuum.reserve_rollover_leaf() {
+                            Ok(l) => l,
+                            Err(e) => {
+                                println!("  Rollover reserve failed: {e:?}");
+                                continue;
+                            }
+                        };
+                        save_hot_continuum_capsule(&capsule_path, &continuum).unwrap();
+                        let past = match cluster.fetch_frontier() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                println!("  Fetch frontier failed: {e}");
+                                continue;
+                            }
+                        };
+                        let payload = CausalPayload::TreeRollover {
+                            new_root: prepared.new_root,
+                        };
+                        let dig = CausalCell::compute_signing_digest(
+                            &net_id,
+                            &past,
+                            &continuum.continuum_id,
+                            continuum.epoch,
+                            continuum.tree_epoch,
+                            leaf,
+                            &payload.digest(),
+                        );
+                        let sig = continuum.sign_reserved_leaf(leaf, &dig);
+                        let mut cell = CausalCell {
+                            network_id: net_id,
+                            cell_id: CausalCell::compute_cell_id(&dig, &sig),
+                            past_cone: past,
+                            continuum_id: continuum.continuum_id,
+                            epoch: continuum.epoch,
+                            tree_epoch: continuum.tree_epoch,
+                            payload,
+                            account_sig: sig,
+                            spam_nonce: 0,
+                        };
+                        cell.stamp_antispam(cluster.manifest.min_antispam_bits);
+                        // N6 + W2: Persist pending tree seed & pending cell STRICTLY BEFORE network send!
+                        let post_epoch = cell.epoch + 1;
+                        save_pending_rollover_tree(&pending_tree_path, &prepared, 0, post_epoch)
+                            .unwrap();
+                        save_pending_cell(&pending_path, &cell).unwrap();
+                        if let Err((quorum_rejected, reason)) = cluster.dry_run_check_quorum(&cell)
+                        {
+                            if quorum_rejected {
+                                let _ = clear_pending_cell(&pending_path);
+                                let _ = clear_pending_rollover_tree(&pending_tree_path);
+                            }
+                            println!("  Rollover dry-run rejected: {reason}");
+                            continue;
+                        }
+                        match cluster.submit_via_p2p_gossip(&cell) {
+                            Ok(fin) => {
+                                continuum.install_new_tree_at_epoch(prepared, 0, post_epoch);
+                                save_hot_continuum_capsule(&capsule_path, &continuum).unwrap();
+                                let _ = clear_pending_cell(&pending_path);
+                                let _ = clear_pending_rollover_tree(&pending_tree_path);
+                                println!(
+                                    "  TREE ROLLOVER finalized ({fin}/5)! Now on tree_epoch={} (1016 fresh leaves).",
+                                    continuum.tree_epoch
+                                );
+                            }
+                            Err(e) => println!(
+                                "  Rollover pending ({e}); cell + new tree seed preserved on disk for exact-byte retry."
+                            ),
+                        }
+                    }
+                    "c" => {
+                        // W1: Query live on-chain `(expected_epoch, tree_epoch)` so ColdRootRecovery
+                        // succeeds even right after restoring an older `operator.vckey` backup!
+                        let (target_epoch, target_tree_epoch) =
+                            match cluster.fetch_continuum_status(&continuum.continuum_id) {
+                                Ok((true, onchain_ep, onchain_tree, _)) => {
+                                    (onchain_ep, onchain_tree + 1)
+                                }
+                                Ok((false, _, _, _)) => {
+                                    println!("  Continuum is not registered on-chain yet.");
+                                    continue;
+                                }
+                                Err(e) => {
+                                    println!("  Failed to query live continuum status: {e}");
+                                    continue;
+                                }
+                            };
+                        let mut rec_chunks = Vec::with_capacity(8);
+                        let mut failed = false;
+                        for idx in 0..8u64 {
+                            let sid = cold_root_session_id(&continuum.continuum_id, idx);
+                            match cluster.pull_and_verify_mpc_secret(sid) {
+                                Ok((ch, _, _)) => rec_chunks.push(ch),
+                                Err(e) => {
+                                    println!("  Dark MPC recovery failed on chunk #{idx}: {e:?}");
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
+                            continue;
+                        }
+                        let cold_pk = continuum.cold_pk();
+                        let cold_prf_hash = continuum.cold_prf_hash();
+                        let cold_sk = match HashRatchetContinuum::reconstruct_cold_sk_verified_full(
+                            &rec_chunks,
+                            &cold_pk,
+                            Some(&cold_prf_hash),
+                        ) {
+                            Ok(sk) => sk,
+                            Err(e) => {
+                                println!("  Cold key verification failed: {e}");
+                                continue;
+                            }
+                        };
+                        let prepared = continuum
+                            .prepare_tree_for_epoch(
+                                target_tree_epoch,
+                                ACCOUNT_XMSS_DEFAULT_HEIGHT,
+                                &mut rng,
+                            )
+                            .expect("prepare recovery tree");
+                        let auth = CausalCell::cold_root_message(
+                            &net_id,
+                            &continuum.continuum_id,
+                            target_epoch,
+                            prepared.new_tree_epoch,
+                            &prepared.new_root,
+                        );
+                        let cold_sig = cold_sk.sign_pure(
+                            &auth,
+                            b"VC-COLD-V5",
+                            Some(rng.random_array::<N>()),
+                        );
+                        drop(cold_sk);
+                        let past = match cluster.fetch_frontier() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                println!("  Fetch frontier failed: {e}");
+                                continue;
+                            }
+                        };
+                        let payload = CausalPayload::ColdRootRecovery {
+                            new_root: prepared.new_root,
+                            cold_sig,
+                        };
+                        let dig = CausalCell::compute_signing_digest(
+                            &net_id,
+                            &past,
+                            &continuum.continuum_id,
+                            target_epoch,
+                            prepared.new_tree_epoch,
+                            0,
+                            &payload.digest(),
+                        );
+                        let sig = HashRatchetContinuum::sign_recovery_leaf0(&prepared, &dig);
+                        let mut cell = CausalCell {
+                            network_id: net_id,
+                            cell_id: CausalCell::compute_cell_id(&dig, &sig),
+                            past_cone: past,
+                            continuum_id: continuum.continuum_id,
+                            epoch: target_epoch,
+                            tree_epoch: prepared.new_tree_epoch,
+                            payload,
+                            account_sig: sig,
+                            spam_nonce: 0,
+                        };
+                        cell.stamp_antispam(cluster.manifest.min_antispam_bits);
+                        // N6 + W2: Persist pending recovery tree & pending cell BEFORE any network send!
+                        let post_epoch = target_epoch + 1;
+                        save_pending_rollover_tree(&pending_tree_path, &prepared, 1, post_epoch)
+                            .unwrap();
+                        save_pending_cell(&pending_path, &cell).unwrap();
+                        if let Err((quorum_rejected, reason)) = cluster.dry_run_check_quorum(&cell)
+                        {
+                            if quorum_rejected {
+                                let _ = clear_pending_cell(&pending_path);
+                                let _ = clear_pending_rollover_tree(&pending_tree_path);
+                            }
+                            println!("  ColdRootRecovery dry-run rejected: {reason}");
+                            continue;
+                        }
+                        match cluster.submit_via_p2p_gossip(&cell) {
+                            Ok(fin) => {
+                                continuum.install_new_tree_at_epoch(prepared, 1, post_epoch);
+                                save_hot_continuum_capsule(&capsule_path, &continuum).unwrap();
+                                let _ = clear_pending_cell(&pending_path);
+                                let _ = clear_pending_rollover_tree(&pending_tree_path);
+                                println!(
+                                    "  COLD ROOT RECOVERY finalized ({fin}/5)! Now on ep={} tree_epoch={} & cold key wiped.",
+                                    continuum.epoch,
+                                    continuum.tree_epoch
+                                );
+                            }
+                            Err(e) => println!(
+                                "  ColdRootRecovery pending ({e}); cell + recovery tree seed preserved on disk for retry."
+                            ),
+                        }
+                    }
+                    _ => {}
+                }
+            }
             "0" | "q" | "quit" | "exit" => {
                 println!(
                     "  Shutting down 5 local P2P nodes. State & QuorumCerts persisted in `{}`.",
@@ -539,7 +1223,7 @@ fn run_sovereign_console(data_dir: &Path) {
                 );
                 break;
             }
-            _ => println!("  Choose 0..6."),
+            _ => println!("  Choose 0..7."),
         }
     }
 }
@@ -637,7 +1321,7 @@ fn run_redteam() {
     println!("BLOCKED");
     passed += 1;
 
-    // 2. STARK inflation & modular wrap-around (lab primitive)
+    // 2. STARK inflation & modular wrap-around (sender + receiver mod-p wraparound — lab primitive)
     print!("  [ 2/12] STARK coin inflation & F_p wrap-around forgery............. ");
     {
         let mut bad = ExecutionTrace::build(TransferWitness {
@@ -649,6 +1333,16 @@ fn run_redteam() {
         .unwrap();
         bad.cols[1][TRACE_LEN - 1] += Fp::new(1_000_000);
         assert!(!stark_verify(&stark_prove(&bad)));
+        // Receiver mod-p wraparound (`init_receiver = p - 10`) MUST also be rejected!
+        assert!(
+            ExecutionTrace::build(TransferWitness {
+                init_sender: 100,
+                init_receiver: GOLDILOCKS_MODULUS - 10,
+                amount: 50,
+                init_acc: Fp::new(77),
+            })
+            .is_err()
+        );
     }
     println!("BLOCKED");
     passed += 1;
@@ -1095,12 +1789,19 @@ fn run_standalone_node(args: &[String]) {
         "validator.vcsec public key does not match manifest entry"
     );
 
-    let peers: Vec<SocketAddr> = manifest
-        .validators
-        .iter()
-        .filter(|v| v.sector_id != sector_id)
-        .filter_map(|v| v.public_addr.parse().ok())
-        .collect();
+    let mut peers: Vec<SocketAddr> = Vec::new();
+    for v in &manifest.validators {
+        if v.sector_id == sector_id {
+            continue;
+        }
+        match v.public_addr.parse::<SocketAddr>() {
+            Ok(sa) => peers.push(sa),
+            Err(e) => eprintln!(
+                "WARNING: skipping unparseable peer addr `{}` for sector #{}: {e}",
+                v.public_addr, v.sector_id
+            ),
+        }
+    }
 
     let dark_pads = DarkLinkPads {
         tx_pad: DiskOtpPad::open(&tx_path).expect("open tx.vcpad"),
@@ -1135,6 +1836,98 @@ fn run_standalone_node(args: &[String]) {
     }
 }
 
+fn parse_hex_32(hex: &str) -> Result<[u8; SLH_PK_BYTES], String> {
+    if hex.len() != SLH_PK_BYTES * 2 {
+        return Err(format!(
+            "expected {} hex chars for SLH-DSA public key, got {}",
+            SLH_PK_BYTES * 2,
+            hex.len()
+        ));
+    }
+    let mut out = [0u8; SLH_PK_BYTES];
+    for i in 0..SLH_PK_BYTES {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("invalid hex byte at offset {i}"))?;
+    }
+    Ok(out)
+}
+
+fn parse_hex_64(hex: &str) -> Result<[u8; 64], String> {
+    if hex.len() != 128 {
+        return Err(format!(
+            "expected 128 hex chars for continuum_id, got {}",
+            hex.len()
+        ));
+    }
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("invalid hex byte at offset {i}"))?;
+    }
+    Ok(out)
+}
+
+fn run_manifest_init(args: &[String]) {
+    if args.len() < 3 {
+        eprintln!("Usage: vibecoded-chain manifest init <out.vcman> <quorum> [--mint <continuum_id_hex>,<max_supply_cap>] <id,name,pk_hex,pub_addr,dark_addr>...");
+        std::process::exit(1);
+    }
+    let out_path = PathBuf::from(&args[0]);
+    if out_path.exists() {
+        eprintln!("Refusing to overwrite existing {}", out_path.display());
+        std::process::exit(1);
+    }
+    let quorum: usize = args[1].parse().expect("valid quorum integer");
+    let mut mint_authority: Option<MintAuthority> = None;
+    let mut validators = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        if args[i] == "--mint" {
+            let spec = args.get(i + 1).expect("missing value after --mint");
+            let parts: Vec<&str> = spec.split(',').collect();
+            if parts.len() != 2 {
+                eprintln!("--mint expects `<128-hex-continuum_id>,<max_supply_cap>`");
+                std::process::exit(1);
+            }
+            let cid = Hash512(parse_hex_64(parts[0]).expect("valid 128-char continuum_id hex"));
+            let cap: u64 = parts[1].parse().expect("valid max_supply_cap u64");
+            mint_authority = Some(MintAuthority {
+                continuum_id: cid,
+                max_supply_cap: cap,
+            });
+            i += 2;
+            continue;
+        }
+        let spec = &args[i];
+        let parts: Vec<&str> = spec.split(',').collect();
+        if parts.len() != 5 {
+            eprintln!("Each validator spec must be `id,name,pk_hex,pub_addr,dark_addr` (got `{spec}`)");
+            std::process::exit(1);
+        }
+        let sector_id: u16 = parts[0].parse().expect("valid sector_id");
+        let pk_bytes = parse_hex_32(parts[2]).expect("valid 64-char pk_hex");
+        validators.push(ValidatorEntry {
+            sector_id,
+            name: parts[1].to_string(),
+            pk: SlhPublicKey::from_bytes(&pk_bytes),
+            public_addr: parts[3].to_string(),
+            dark_addr: parts[4].to_string(),
+        });
+        i += 1;
+    }
+    let manifest = NetworkManifest::new(validators, quorum, Vec::new(), mint_authority)
+        .expect("invalid manifest (remember Byzantine quorum requires 3*q > 2*n)");
+    fs::write(&out_path, manifest.canonical_bytes()).expect("write manifest.vcman");
+    println!(
+        "Created {} | net_id={}.. | quorum={}/{} | mint_auth={}",
+        out_path.display(),
+        manifest.network_id().short_hex(),
+        manifest.quorum_threshold,
+        manifest.validators.len(),
+        mint_authority.is_some()
+    );
+}
+
 fn run_public_ping(args: &[String]) {
     if args.is_empty() {
         eprintln!("Usage: vibecoded-chain ping <public_ip:port>");
@@ -1143,20 +1936,30 @@ fn run_public_ping(args: &[String]) {
     let addr: SocketAddr = args[0].parse().expect("valid ip:port");
     let t0 = Instant::now();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect");
-    let body = encode_public_msg(&PublicWireMessage::StatusReq);
-    stream
-        .write_all(&(body.len() as u32).to_le_bytes())
-        .unwrap();
-    stream.write_all(&body).unwrap();
-    let mut lb = [0u8; 4];
-    stream.read_exact(&mut lb).unwrap();
-    let len = u32::from_le_bytes(lb) as usize;
-    let mut resp = vec![0u8; len];
-    stream.read_exact(&mut resp).unwrap();
-    println!(
-        "Plane-1 PONG from {addr} in {:.2} ms (0 OTP bytes consumed)",
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    write_public_packet(&mut stream, &PublicWireMessage::StatusReq).expect("send StatusReq");
+    match read_public_packet(&mut stream).expect("read StatusResp") {
+        PublicWireMessage::StatusResp {
+            network_id,
+            sector_id,
+            sector_name,
+            finalized_count,
+            note_state_root,
+            ..
+        } => {
+            println!(
+                "Plane-1 PONG from {addr} in {:.2} ms (0 OTP) | net={}.. | sector=#{sector_id} ({sector_name}) | finalized={finalized_count} | note_root={}..",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                network_id.short_hex(),
+                note_state_root.short_hex()
+            );
+        }
+        other => {
+            eprintln!("Unexpected ping reply from {addr}: {other:?}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -1172,16 +1975,43 @@ fn main() {
             run_sovereign_console(&dir);
         }
         "keygen" => run_keygen(&args[1..]),
+        "manifest" if args.get(1).map(|s| s.as_str()) == Some("init") => {
+            run_manifest_init(&args[2..]);
+        }
         "pad" if args.get(1).map(|s| s.as_str()) == Some("forge") => {
             if args.len() < 4 {
                 eprintln!("Usage: vibecoded-chain pad forge <tx.vcpad> <rx.vcpad> [kb]");
                 std::process::exit(1);
             }
-            let kb: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(256);
-            DiskOtpPad::forge_directed_pair(&args[2], &args[3], kb * 1024)
+            let tx_p = PathBuf::from(&args[2]);
+            let rx_p = PathBuf::from(&args[3]);
+            if tx_p == rx_p {
+                eprintln!("Refusing to forge TX and RX pads to the exact same path");
+                std::process::exit(1);
+            }
+            if tx_p.exists() || rx_p.exists() {
+                eprintln!("Refusing to overwrite existing .vcpad file (pass fresh paths)");
+                std::process::exit(1);
+            }
+            let kb: usize = match args.get(4) {
+                Some(s) => s.parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid pad size in KB: `{s}`");
+                    std::process::exit(1);
+                }),
+                None => 256,
+            };
+            let Some(pad_bytes) = kb.checked_mul(1024) else {
+                eprintln!("Pad size overflow: {kb} KB");
+                std::process::exit(1);
+            };
+            if kb == 0 {
+                eprintln!("Pad size must be >= 1 KB");
+                std::process::exit(1);
+            }
+            DiskOtpPad::forge_directed_pair(&tx_p, &rx_p, pad_bytes)
                 .expect("forge raw OS-entropy OTP pair");
             println!(
-                "Forged {kb} KB OS-entropy directed OTP pair: TX={} | RX={}",
+                "Forged {kb} KB OS-entropy directed OTP pair (0o600): TX={} | RX={}",
                 args[2], args[3]
             );
         }
@@ -1196,11 +2026,12 @@ fn main() {
             run_benchmarks();
         }
         _ => {
-            println!("Vibecoded Chain v0.5 — FIPS 205 Hash Ledger & Dark IT-MPC Vault:");
-            println!("  vibecoded-chain                                   (Local 5-node P2P console)");
-            println!("  vibecoded-chain keygen <dir>                      (Create persistent 0o600 FIPS 205 key)");
-            println!("  vibecoded-chain pad forge <tx.vcpad> <rx.vcpad> [kb]");
-            println!("  vibecoded-chain node <manifest.vcman> <id> <pub> <dark> <dir> <tx> <rx>");
+            println!("Vibecoded Chain v0.5.1 — FIPS 205 Hash Ledger & Dark IT-MPC Vault:");
+            println!("  vibecoded-chain                                        (Local 5-node P2P console)");
+            println!("  vibecoded-chain keygen <dir>                           (Create persistent 0o600 FIPS 205 key)");
+            println!("  vibecoded-chain manifest init <out.vcman> <q> <id,name,pk,pub,dark>...");
+            println!("  vibecoded-chain pad forge <tx.vcpad> <rx.vcpad> [kb]   (Forge 1 directed pair; use 2 pairs/link!)");
+            println!("  vibecoded-chain node <manifest.vcman> <id> <pub> <dark> <dir> <s2c_tx.vcpad> <c2s_rx.vcpad>");
             println!("  vibecoded-chain ping <pub_ip:port>");
             println!("  vibecoded-chain lab | redteam | bench | all");
         }

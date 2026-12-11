@@ -5,7 +5,7 @@
 //! - Accounts (`Continuum`) authenticate via FIPS 205 WOTS+/XMSS trees (`tree_epoch`, monotonic
 //!   `leaf_idx > last_finalized_leaf`, last 8 leaves reserved for planned `TreeRollover`,
 //!   emergency `ColdRootRecovery` via cold FIPS 205 `SLH-DSA-SHAKE-128f` root).
-//! - Bound to `NetworkManifest` (`2q > n`), controlled issuance, unique `note_id`, incremental
+//! - Bound to `NetworkManifest` (`3q > 2n`), controlled issuance, unique `note_id`, incremental
 //!   order-independent `NoteMerkleTrie`, strictly 1 staged cell per continuum.
 
 use crate::cell::{
@@ -31,6 +31,8 @@ pub struct ContinuumTrack {
     pub latest_cell: Hash512,
 }
 
+pub const MAX_CONTINUUM_LABEL_LEN: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LatticeError {
     InvalidManifest(ManifestError),
@@ -45,6 +47,7 @@ pub enum LatticeError {
     PastConeTooLarge,
     UnknownContinuum,
     ContinuumAlreadyExists,
+    LabelTooLong,
     InvalidEpoch { expected: u64, got: u64 },
     InvalidTreeEpoch { expected: u64, got: u64 },
     InvalidTreeHeight(u8),
@@ -65,6 +68,36 @@ pub enum LatticeError {
     UnknownSector(u16),
     InvalidSectorAttestation,
     InsufficientQuorumCert { have: usize, need: usize },
+}
+
+/// Stateless verification of a single `BatchInclusionProof` (can run OUTSIDE any state mutex!).
+pub fn verify_batch_inclusion_proof_stateless(
+    network_id: &Hash256,
+    validator_set_version: u32,
+    sector_keys: &HashMap<u16, SlhPublicKey>,
+    att: &SectorAttestation,
+) -> Result<(), LatticeError> {
+    let hdr = &att.batch.header;
+    if hdr.network_id != *network_id {
+        return Err(LatticeError::WrongNetworkId);
+    }
+    if hdr.validator_set_version != validator_set_version {
+        return Err(LatticeError::WrongValidatorSetVersion);
+    }
+    if hdr.batch_seq == 0 {
+        return Err(LatticeError::InvalidSectorAttestation);
+    }
+    if !att.verify_merkle_inclusion() {
+        return Err(LatticeError::InvalidSectorAttestation);
+    }
+    let sector_pk = sector_keys
+        .get(&hdr.validator_id)
+        .ok_or(LatticeError::UnknownSector(hdr.validator_id))?;
+    let msg = hdr.signing_message();
+    if !slh_verify_pure(sector_pk, &msg, b"VC-BATCH-V5", &att.batch.slh_sig) {
+        return Err(LatticeError::InvalidSectorAttestation);
+    }
+    Ok(())
 }
 
 /// Vibecoded Chain v0.5 Causal DAG Lattice with FIPS 205 Consistent Broadcast & XMSS Accounts.
@@ -109,7 +142,7 @@ impl CausalLattice {
                 public_value: g.public_value,
             };
             live_notes.insert(note_id, rec);
-            note_trie.insert(&rec, true);
+            note_trie.insert(&rec);
         }
 
         Ok(Self {
@@ -142,6 +175,22 @@ impl CausalLattice {
         tips
     }
 
+    /// Bounded frontier summary (`N7`): returns `(at most max_tips sorted tips, total_tip_count,
+    /// full 256-bit digest over ALL sorted tips)` so `StatusResp` NEVER blows wire decode limits
+    /// even with > 4096 frontier tips, while `sync_handle` still detects ANY divergence!
+    pub fn frontier_summary(&self, max_tips: usize) -> (Vec<Hash512>, u64, Hash256) {
+        let mut tips = self.current_frontier();
+        let total = tips.len() as u64;
+        let mut raw = Vec::with_capacity(8 + tips.len() * 64);
+        raw.extend_from_slice(&total.to_le_bytes());
+        for t in &tips {
+            raw.extend_from_slice(&t.0);
+        }
+        let digest = Hash256::domain(b"VC-FRONTIER-DIGEST-V5", &[&raw]);
+        tips.truncate(max_tips);
+        (tips, total, digest)
+    }
+
     pub fn note_state_root(&self) -> Hash256 {
         self.note_trie.root()
     }
@@ -150,10 +199,23 @@ impl CausalLattice {
         if self.cells.contains_key(&cell.cell_id) {
             return Err(LatticeError::DuplicateCell);
         }
-        self.validate_cell_rules(cell)
+        self.validate_cell_rules_inner(cell, false)
     }
 
-    fn validate_cell_rules(&self, cell: &CausalCell) -> Result<(), LatticeError> {
+    /// Lock-minimized dry-run where expensive cold FIPS 205 SLH-DSA signature was ALREADY verified
+    /// outside the mutex!
+    pub fn dry_run_validate_preverified(&self, cell: &CausalCell) -> Result<(), LatticeError> {
+        if self.cells.contains_key(&cell.cell_id) {
+            return Err(LatticeError::DuplicateCell);
+        }
+        self.validate_cell_rules_inner(cell, true)
+    }
+
+    fn validate_cell_rules_inner(
+        &self,
+        cell: &CausalCell,
+        cold_slh_preverified: bool,
+    ) -> Result<(), LatticeError> {
         if cell.network_id != self.network_id {
             return Err(LatticeError::WrongNetworkId);
         }
@@ -200,11 +262,14 @@ impl CausalLattice {
         // 4. Verify Account XMSS / Cold FIPS 205 SLH-DSA signature & payload rules
         match &cell.payload {
             CausalPayload::ContinuumGenesis {
+                label,
                 cold_pk,
                 initial_root,
                 cold_sig,
-                ..
             } => {
+                if label.len() > MAX_CONTINUUM_LABEL_LEN {
+                    return Err(LatticeError::LabelTooLong);
+                }
                 if self.continuums.contains_key(&cell.continuum_id) {
                     return Err(LatticeError::ContinuumAlreadyExists);
                 }
@@ -229,18 +294,20 @@ impl CausalLattice {
                 if HashRatchetContinuum::derive_continuum_id(cold_pk) != cell.continuum_id {
                     return Err(LatticeError::InvalidColdSlhSignature);
                 }
-                let auth_msg = CausalCell::cold_root_message(
-                    &self.network_id,
-                    &cell.continuum_id,
-                    0,
-                    0,
-                    initial_root,
-                );
-                if !slh_verify_pure(cold_pk, &auth_msg, b"VC-COLD-V5", cold_sig) {
-                    return Err(LatticeError::InvalidColdSlhSignature);
-                }
-                if !xmss_account_verify(initial_root, 0, &sig_digest.0, &cell.account_sig) {
-                    return Err(LatticeError::InvalidAccountXmssSignature);
+                if !cold_slh_preverified {
+                    let auth_msg = CausalCell::cold_root_message(
+                        &self.network_id,
+                        &cell.continuum_id,
+                        0,
+                        0,
+                        initial_root,
+                    );
+                    if !slh_verify_pure(cold_pk, &auth_msg, b"VC-COLD-V5", cold_sig) {
+                        return Err(LatticeError::InvalidColdSlhSignature);
+                    }
+                    if !xmss_account_verify(initial_root, 0, &sig_digest.0, &cell.account_sig) {
+                        return Err(LatticeError::InvalidAccountXmssSignature);
+                    }
                 }
             }
             CausalPayload::ColdRootRecovery { new_root, cold_sig } => {
@@ -267,23 +334,25 @@ impl CausalLattice {
                 if cell.account_sig.leaf_idx != 0 {
                     return Err(LatticeError::InvalidAccountXmssSignature);
                 }
-                let auth_msg = CausalCell::cold_root_message(
-                    &self.network_id,
-                    &cell.continuum_id,
-                    cell.epoch,
-                    target_tree_epoch,
-                    new_root,
-                );
-                if !slh_verify_pure(&track.cold_pk, &auth_msg, b"VC-COLD-V5", cold_sig) {
-                    return Err(LatticeError::InvalidColdSlhSignature);
-                }
-                if !xmss_account_verify(
-                    new_root,
-                    target_tree_epoch,
-                    &sig_digest.0,
-                    &cell.account_sig,
-                ) {
-                    return Err(LatticeError::InvalidAccountXmssSignature);
+                if !cold_slh_preverified {
+                    let auth_msg = CausalCell::cold_root_message(
+                        &self.network_id,
+                        &cell.continuum_id,
+                        cell.epoch,
+                        target_tree_epoch,
+                        new_root,
+                    );
+                    if !slh_verify_pure(&track.cold_pk, &auth_msg, b"VC-COLD-V5", cold_sig) {
+                        return Err(LatticeError::InvalidColdSlhSignature);
+                    }
+                    if !xmss_account_verify(
+                        new_root,
+                        target_tree_epoch,
+                        &sig_digest.0,
+                        &cell.account_sig,
+                    ) {
+                        return Err(LatticeError::InvalidAccountXmssSignature);
+                    }
                 }
             }
             payload => {
@@ -398,6 +467,20 @@ impl CausalLattice {
     }
 
     pub fn stage_cell(&mut self, cell: CausalCell) -> Result<Hash512, LatticeError> {
+        self.stage_cell_inner(cell, false)
+    }
+
+    /// Lock-minimized staging where expensive cold FIPS 205 SLH-DSA signature was ALREADY verified
+    /// outside the mutex!
+    pub fn stage_preverified_cell(&mut self, cell: CausalCell) -> Result<Hash512, LatticeError> {
+        self.stage_cell_inner(cell, true)
+    }
+
+    fn stage_cell_inner(
+        &mut self,
+        cell: CausalCell,
+        cold_slh_preverified: bool,
+    ) -> Result<Hash512, LatticeError> {
         if self.cells.contains_key(&cell.cell_id) {
             return Err(LatticeError::DuplicateCell);
         }
@@ -421,7 +504,7 @@ impl CausalLattice {
             }
         }
 
-        self.validate_cell_rules(&cell)?;
+        self.validate_cell_rules_inner(&cell, cold_slh_preverified)?;
 
         let id = cell.cell_id;
         self.epoch_locks.insert(lock_key, id);
@@ -435,37 +518,40 @@ impl CausalLattice {
         cell: &CausalCell,
         att: &SectorAttestation,
     ) -> Result<(), LatticeError> {
-        let hdr = &att.batch.header;
-        if hdr.network_id != self.network_id {
-            return Err(LatticeError::WrongNetworkId);
-        }
-        if hdr.validator_set_version != self.validator_set_version {
-            return Err(LatticeError::WrongValidatorSetVersion);
-        }
         if att.cell_id != cell.cell_id {
             return Err(LatticeError::InvalidSectorAttestation);
         }
-        if !att.verify_merkle_inclusion() {
-            return Err(LatticeError::InvalidSectorAttestation);
-        }
-        let sector_pk = self
-            .sector_keys
-            .get(&hdr.validator_id)
-            .ok_or(LatticeError::UnknownSector(hdr.validator_id))?;
-
-        let msg = hdr.signing_message();
-        if !slh_verify_pure(sector_pk, &msg, b"VC-BATCH-V5", &att.batch.slh_sig) {
-            return Err(LatticeError::InvalidSectorAttestation);
-        }
+        verify_batch_inclusion_proof_stateless(
+            &self.network_id,
+            self.validator_set_version,
+            &self.sector_keys,
+            att,
+        )?;
         Ok(())
+    }
+
+    /// Returns `true` if the `(continuum_id, epoch)` slot has ALREADY been finalized
+    /// (by any winning cell, including a conflicting fork winning over a local staged cell).
+    pub fn is_slot_finalized(&self, continuum_id: &Hash512, epoch: u64) -> bool {
+        match self.continuums.get(continuum_id) {
+            Some(track) => track.expected_epoch > epoch,
+            None => false,
+        }
     }
 
     fn commit_finalized_cell(&mut self, cell: CausalCell, cert: QuorumCert) {
         let id = cell.cell_id;
         let slot_key = (cell.continuum_id, cell.epoch);
         self.epoch_locks.remove(&slot_key);
-        if self.continuum_staged.get(&cell.continuum_id) == Some(&id) {
-            self.continuum_staged.remove(&cell.continuum_id);
+        // H1 fix: unconditionally evict ANY staged cell for this continuum (including a losing
+        // conflicting fork cell `old_id != id` at the same or older epoch!) so continuum_staged
+        // and staged_cells NEVER wedge!
+        if let Some(prev_staged_id) = self.continuum_staged.remove(&cell.continuum_id) {
+            if let Some(prev_cell) = self.staged_cells.remove(&prev_staged_id) {
+                self.epoch_locks
+                    .remove(&(prev_cell.continuum_id, prev_cell.epoch));
+            }
+            self.attestations.remove(&prev_staged_id);
         }
         self.staged_cells.remove(&id);
         self.attestations.remove(&id);
@@ -515,8 +601,8 @@ impl CausalLattice {
                             commitment: output.commitment,
                             public_value: output.public_value,
                         };
-                        let is_new = self.live_notes.insert(note_id, rec).is_none();
-                        self.note_trie.insert(&rec, is_new);
+                        self.live_notes.insert(note_id, rec);
+                        self.note_trie.insert(&rec);
                         self.total_minted_supply += output.public_value;
                     }
                     CausalPayload::NoteTransfer {
@@ -524,8 +610,8 @@ impl CausalLattice {
                         outputs,
                         ..
                     } => {
-                        let existed = self.live_notes.remove(input_note_id).is_some();
-                        self.note_trie.remove(input_note_id, existed);
+                        self.live_notes.remove(input_note_id);
+                        self.note_trie.remove(input_note_id);
                         for (idx, o) in outputs.iter().enumerate() {
                             let note_id = NoteOutput::derive_note_id(&id, idx as u32);
                             let rec = NoteRecord {
@@ -533,8 +619,8 @@ impl CausalLattice {
                                 commitment: o.commitment,
                                 public_value: o.public_value,
                             };
-                            let is_new = self.live_notes.insert(note_id, rec).is_none();
-                            self.note_trie.insert(&rec, is_new);
+                            self.live_notes.insert(note_id, rec);
+                            self.note_trie.insert(&rec);
                         }
                     }
                     CausalPayload::CausalSeal { .. } => {}
@@ -579,7 +665,8 @@ impl CausalLattice {
         };
 
         if count >= self.quorum_threshold {
-            self.validate_cell_rules(&cell)?;
+            // Staged cells already passed full validation (including cold SLH-DSA) at stage time!
+            self.validate_cell_rules_inner(&cell, true)?;
             let mut atts: Vec<SectorAttestation> = self
                 .attestations
                 .get(&att.cell_id)
@@ -611,12 +698,15 @@ impl CausalLattice {
         if cert.cell_id != cell.cell_id {
             return Err(LatticeError::InvalidSectorAttestation);
         }
-        self.validate_cell_rules(&cell)?;
+        // Only skip cold_sig when `cell` is `ContinuumGenesis` (statelessly verified outside lock);
+        // `ColdRootRecovery` requires `track.cold_pk` from state unless caller explicitly verified it.
+        let skip_cold = matches!(cell.payload, CausalPayload::ContinuumGenesis { .. });
+        self.validate_cell_rules_inner(&cell, skip_cold)?;
 
         let mut seen_sectors = HashSet::new();
         for att in &cert.attestations {
             if !seen_sectors.insert(att.sector_id()) {
-                continue;
+                return Err(LatticeError::InvalidSectorAttestation);
             }
             self.verify_attestation_for_cell(&cell, att)?;
         }
@@ -627,9 +717,127 @@ impl CausalLattice {
             });
         }
 
+        let mut canonical_cert = cert;
+        canonical_cert.attestations.sort_by_key(|a| a.sector_id());
         let id = cell.cell_id;
-        self.commit_finalized_cell(cell, cert);
+        self.commit_finalized_cell(cell, canonical_cert);
         Ok(id)
+    }
+
+    /// Commits a cell whose `QuorumCert` attestations were ALREADY cryptographically verified
+    /// outside the mutex (M12 lock-free verification path!). Validity is strictly monotone &
+    /// history-independent: any `>= q` distinct valid signatures under `3q > 2n` always import!
+    pub fn apply_preverified_finalized_with_cert(
+        &mut self,
+        cell: CausalCell,
+        cert: QuorumCert,
+    ) -> Result<Hash512, LatticeError> {
+        if self.cells.contains_key(&cell.cell_id) {
+            return Ok(cell.cell_id);
+        }
+        if cert.cell_id != cell.cell_id {
+            return Err(LatticeError::InvalidSectorAttestation);
+        }
+        // Only skip cold_sig when `cell` is `ContinuumGenesis` (statelessly verified outside lock);
+        // `ColdRootRecovery` requires `track.cold_pk` from state unless caller explicitly verified it.
+        let skip_cold = matches!(cell.payload, CausalPayload::ContinuumGenesis { .. });
+        self.validate_cell_rules_inner(&cell, skip_cold)?;
+        let mut seen_sectors = HashSet::new();
+        for att in &cert.attestations {
+            if att.cell_id != cell.cell_id || !seen_sectors.insert(att.sector_id()) {
+                return Err(LatticeError::InvalidSectorAttestation);
+            }
+        }
+        if seen_sectors.len() < self.quorum_threshold {
+            return Err(LatticeError::InsufficientQuorumCert {
+                have: seen_sectors.len(),
+                need: self.quorum_threshold,
+            });
+        }
+        let mut canonical_cert = cert;
+        canonical_cert.attestations.sort_by_key(|a| a.sector_id());
+        let id = cell.cell_id;
+        self.commit_finalized_cell(cell, canonical_cert);
+        Ok(id)
+    }
+
+    /// Records an attestation that was ALREADY cryptographically verified outside the mutex (M12).
+    pub fn record_preverified_attestation(
+        &mut self,
+        att: &SectorAttestation,
+    ) -> Result<Option<QuorumCert>, LatticeError> {
+        if self.finalized_cells.contains(&att.cell_id) {
+            return Ok(self.quorum_certs.get(&att.cell_id).cloned());
+        }
+        let cell = self
+            .staged_cells
+            .get(&att.cell_id)
+            .ok_or(LatticeError::UnknownParent(att.cell_id))?
+            .clone();
+        let count = {
+            let entry = self.attestations.entry(att.cell_id).or_default();
+            entry.insert(att.sector_id(), att.clone());
+            entry.len()
+        };
+        if count >= self.quorum_threshold {
+            // Staged cells already passed full validation (including cold SLH-DSA) at stage time!
+            self.validate_cell_rules_inner(&cell, true)?;
+            let mut atts: Vec<SectorAttestation> = self
+                .attestations
+                .get(&att.cell_id)
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            atts.sort_by_key(|a| a.sector_id());
+            let cert = QuorumCert {
+                cell_id: att.cell_id,
+                attestations: atts,
+            };
+            let committed = self.staged_cells.remove(&att.cell_id).unwrap();
+            self.commit_finalized_cell(committed, cert.clone());
+            return Ok(Some(cert));
+        }
+        Ok(None)
+    }
+
+    /// Returns `true` iff `cell` carries a cryptographically valid account signature from the
+    /// continuum's active XMSS tree (used to authenticate genuine equivocation proofs before
+    /// quiescing re-gossip on a contested slot — `N1`).
+    pub fn is_valid_account_signature(&self, cell: &CausalCell) -> bool {
+        let Some(track) = self.continuums.get(&cell.continuum_id) else {
+            return false;
+        };
+        let sig_digest = cell.signing_digest();
+        if CausalCell::compute_cell_id(&sig_digest, &cell.account_sig) != cell.cell_id {
+            return false;
+        }
+        match &cell.payload {
+            CausalPayload::ColdRootRecovery { new_root, cold_sig } => {
+                let target_te = track.tree_epoch + 1;
+                if cell.tree_epoch != target_te {
+                    return false;
+                }
+                let auth = CausalCell::cold_root_message(
+                    &self.network_id,
+                    &cell.continuum_id,
+                    cell.epoch,
+                    target_te,
+                    new_root,
+                );
+                slh_verify_pure(&track.cold_pk, &auth, b"VC-COLD-V5", cold_sig)
+                    && xmss_account_verify(new_root, target_te, &sig_digest.0, &cell.account_sig)
+            }
+            _ => {
+                cell.tree_epoch == track.tree_epoch
+                    && xmss_account_verify(
+                        &track.active_root,
+                        track.tree_epoch,
+                        &sig_digest.0,
+                        &cell.account_sig,
+                    )
+            }
+        }
     }
 
     pub fn is_finalized(&self, cell_id: &Hash512) -> bool {
@@ -1140,5 +1348,203 @@ mod tests {
         assert!(!net.lattice.is_finalized(&id_a));
         assert!(!net.lattice.is_finalized(&id_c));
         assert_eq!(net.lattice.quorum_certs[&id_b].attestations.len(), 4);
+    }
+
+    /// v0.5.1 Regression Test: H2 (3q > 2n rejects 3/5 and 2/3), H1 (losing staged fork evicted
+    /// on commit), A-M1 (duplicate sector_id in QuorumCert rejected), A-M4 (batch_seq equivocation).
+    #[test]
+    fn v051_h2_bft_quorum_h1_fork_eviction_and_cert_hygiene() {
+        let mut rng = ShakeRng::from_seed(b"v051-h1-h2-checks");
+        let mut vals5 = Vec::new();
+        for i in 0..5u16 {
+            let sk = SlhSecretKey::generate(&mut rng);
+            vals5.push(ValidatorEntry {
+                sector_id: i,
+                name: format!("V{i}"),
+                pk: sk.public_key(),
+                public_addr: format!("127.0.0.1:{}", 21000 + i),
+                dark_addr: format!("127.0.0.1:{}", 22000 + i),
+            });
+        }
+        // H2: 3/5 (3*3=9 <= 10) and 2/3 (3*2=6 <= 6) MUST be rejected!
+        assert!(matches!(
+            NetworkManifest::new(vals5.clone(), 3, Vec::new(), None),
+            Err(ManifestError::InvalidQuorumThreshold { q: 3, n: 5 })
+        ));
+        assert!(matches!(
+            NetworkManifest::new(vals5[..3].to_vec(), 2, Vec::new(), None),
+            Err(ManifestError::InvalidQuorumThreshold { q: 2, n: 3 })
+        ));
+        // 4/5 (12 > 10), 3/4 (9 > 8), and 2/2 (6 > 4) MUST succeed!
+        assert!(NetworkManifest::new(vals5.clone(), 4, Vec::new(), None).is_ok());
+        assert!(NetworkManifest::new(vals5[..4].to_vec(), 3, Vec::new(), None).is_ok());
+        assert!(NetworkManifest::new(vals5[..2].to_vec(), 2, Vec::new(), None).is_ok());
+
+        // H1: Minority node stages conflicting cell_A, then receives finalized cell_B ->
+        // cell_A MUST be evicted from continuum_staged/staged_cells/epoch_locks so ep=2 succeeds!
+        let mut net = TestNet::new(&mut rng, Vec::new(), None);
+        let mut minority = CausalLattice::from_manifest(&net.manifest).unwrap();
+        let mut alice = HashRatchetContinuum::create_with_height("Alice", 5, &mut rng);
+        net.register(&mut alice, &mut rng);
+        let gen_id = net.lattice.cell_order[0];
+        minority
+            .apply_finalized_with_cert(
+                net.lattice.cells[&gen_id].clone(),
+                net.lattice.quorum_certs[&gen_id].clone(),
+            )
+            .unwrap();
+
+        let cell_a = net.build_normal_cell(
+            &mut alice,
+            CausalPayload::CausalSeal {
+                content_hash: Hash512(sha3_512(b"fork-A")),
+                context_tag: Hash256::domain(b"F", &[b"A"]),
+            },
+        );
+        let cell_b = net.build_normal_cell(
+            &mut alice,
+            CausalPayload::CausalSeal {
+                content_hash: Hash512(sha3_512(b"fork-B")),
+                context_tag: Hash256::domain(b"F", &[b"B"]),
+            },
+        );
+        minority.stage_cell(cell_a.clone()).unwrap();
+        assert_eq!(minority.continuum_staged.get(&alice.continuum_id), Some(&cell_a.cell_id));
+
+        // Majority finalizes cell_B
+        net.finalize(cell_b.clone(), &mut rng).unwrap();
+        let cert_b = net.lattice.quorum_certs[&cell_b.cell_id].clone();
+
+        // A-M1: Duplicate sector_id inside QuorumCert MUST be rejected!
+        let mut dup_cert = cert_b.clone();
+        dup_cert.attestations.push(dup_cert.attestations[0].clone());
+        assert_eq!(
+            minority.apply_finalized_with_cert(cell_b.clone(), dup_cert),
+            Err(LatticeError::InvalidSectorAttestation)
+        );
+
+        // Valid cert_B commits on minority AND evicts losing cell_A!
+        minority
+            .apply_finalized_with_cert(cell_b.clone(), cert_b)
+            .unwrap();
+        assert!(!minority.continuum_staged.contains_key(&alice.continuum_id));
+        assert!(!minority.staged_cells.contains_key(&cell_a.cell_id));
+        assert!(minority.is_slot_finalized(&alice.continuum_id, 1));
+
+        // Next epoch (ep=2) stages cleanly on minority without ContinuumAlreadyStaged!
+        alice.mark_epoch_finalized();
+        let cell_c = net.build_normal_cell(
+            &mut alice,
+            CausalPayload::CausalSeal {
+                content_hash: Hash512(sha3_512(b"honest-ep2")),
+                context_tag: Hash256::ZERO,
+            },
+        );
+        minority.stage_cell(cell_c.clone()).unwrap();
+
+        // Monotone QuorumCert liveness: even if 1 Byzantine validator (V0) reuses `batch_seq = 1`
+        // across different Merkle roots (`cell_b` and `cell_c`), a valid 4/5 QuorumCert containing
+        // V0 MUST still import cleanly without partitioning honest nodes!
+        let byz_p0 = net.sign_personal_batch(0, 1, &[cell_c.cell_id], &mut rng);
+        let h_p1 = net.sign_personal_batch(1, 20, &[cell_c.cell_id], &mut rng);
+        let h_p2 = net.sign_personal_batch(2, 20, &[cell_c.cell_id], &mut rng);
+        let h_p3 = net.sign_personal_batch(3, 20, &[cell_c.cell_id], &mut rng);
+        let cert_c = QuorumCert {
+            cell_id: cell_c.cell_id,
+            attestations: vec![
+                byz_p0[0].clone(),
+                h_p1[0].clone(),
+                h_p2[0].clone(),
+                h_p3[0].clone(),
+            ],
+        };
+        minority
+            .apply_finalized_with_cert(cell_c.clone(), cert_c)
+            .expect("valid 4/5 QuorumCert MUST import even when 1 Byzantine signer reuses batch_seq");
+        assert!(minority.is_finalized(&cell_c.cell_id));
+
+        // L1 / Manifest checks: GenesisExceedsSupplyCap, SupplyCapExceeded, and unsorted manifest rejection!
+        let gen_alloc = vec![NoteOutput::create(&alice.continuum_id, 600, &[0x11u8; 32])];
+        assert!(matches!(
+            NetworkManifest::new(
+                vals5.clone(),
+                4,
+                gen_alloc.clone(),
+                Some(MintAuthority {
+                    continuum_id: alice.continuum_id,
+                    max_supply_cap: 500,
+                }),
+            ),
+            Err(ManifestError::GenesisExceedsSupplyCap {
+                genesis_sum: 600,
+                cap: 500
+            })
+        ));
+        // Unsorted validator order in canonical bytes MUST be rejected on decode!
+        let mut raw_man = NetworkManifest::new(vals5.clone(), 4, Vec::new(), None)
+            .unwrap()
+            .canonical_bytes();
+        // Flip first validator's sector_id from 0 to 5 (> second validator's 1)
+        // Header: 8B magic + 4*4B u32 + 4B v_cnt = offset 28 is validator[0].sector_id (u16 LE)
+        raw_man[28] = 5;
+        raw_man[29] = 0;
+        assert!(matches!(
+            NetworkManifest::from_canonical_bytes(&raw_man),
+            Err(ManifestError::InvalidEncoding(
+                "validators must be strictly sorted by sector_id"
+            ))
+        ));
+
+        // SupplyCapExceeded: genesis=600, cap=1000 -> mint 400 succeeds, mint +1 fails with SupplyCapExceeded!
+        let mut cap_net = TestNet::new(
+            &mut rng,
+            gen_alloc,
+            Some(MintAuthority {
+                continuum_id: alice.continuum_id,
+                max_supply_cap: 1000,
+            }),
+        );
+        let mut minter = HashRatchetContinuum::create_with_height("Minter", 5, &mut rng);
+        let minter_cid = minter.continuum_id;
+        cap_net.manifest.mint_authority = Some(MintAuthority {
+            continuum_id: minter_cid,
+            max_supply_cap: 1000,
+        });
+        cap_net.lattice = CausalLattice::from_manifest(&cap_net.manifest).unwrap();
+        cap_net.register(&mut minter, &mut rng);
+        let ok_mint = cap_net.build_normal_cell(
+            &mut minter,
+            CausalPayload::NoteMint {
+                output: NoteOutput::create(&minter_cid, 400, &[0x22u8; 32]),
+            },
+        );
+        cap_net.finalize(ok_mint, &mut rng).unwrap();
+        minter.mark_epoch_finalized();
+        assert_eq!(cap_net.lattice.total_minted_supply, 1000);
+        let over_mint = cap_net.build_normal_cell(
+            &mut minter,
+            CausalPayload::NoteMint {
+                output: NoteOutput::create(&minter_cid, 1, &[0x33u8; 32]),
+            },
+        );
+        assert_eq!(
+            cap_net.lattice.dry_run_validate(&over_mint),
+            Err(LatticeError::SupplyCapExceeded)
+        );
+
+        // Duplicate validator public key across distinct sector_ids MUST be rejected!
+        let mut dup_pk_vals = vals5.clone();
+        dup_pk_vals[1].pk = dup_pk_vals[0].pk;
+        assert!(matches!(
+            NetworkManifest::new(dup_pk_vals, 4, Vec::new(), None),
+            Err(ManifestError::DuplicateValidatorPublicKey(1))
+        ));
+
+        // Independent rollover leaf counter: reserving a rollover leaf MUST NOT burn normal leaves!
+        let mut roll_acc = HashRatchetContinuum::create_with_height("RollSep", 5, &mut rng);
+        assert_eq!(roll_acc.reserve_normal_leaf().unwrap(), 0);
+        assert_eq!(roll_acc.reserve_rollover_leaf().unwrap(), 24);
+        assert_eq!(roll_acc.reserve_normal_leaf().unwrap(), 1);
+        assert_eq!(roll_acc.remaining_normal_leaves(), 22);
     }
 }

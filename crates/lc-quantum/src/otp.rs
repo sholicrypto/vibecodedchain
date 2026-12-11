@@ -100,6 +100,10 @@ pub enum OtpError {
     CircuitBreakerTripped,
     /// Direction mismatch (e.g. TX pad accidentally used on RX side).
     DirectionMismatch,
+    /// Two-time pad detected: TX and RX pads share the same `pair_id` (same underlying entropy!).
+    SamePairIdTwoTimePad,
+    /// Underlying storage read/write/fsync failed (fail-closed: never emit frame without durable cursor!).
+    IoFailure,
 }
 
 const MAX_CONSECUTIVE_MAC_FAILURES: u32 = 8;
@@ -188,7 +192,7 @@ impl OtpTape {
 
         let mut cw_key_vec = self.burn_slice(CW_KEY_BYTES)?;
         let mut pad = self.burn_slice(plaintext.len())?;
-        let cw_key: [u8; CW_KEY_BYTES] = cw_key_vec.as_slice().try_into().unwrap();
+        let mut cw_key: [u8; CW_KEY_BYTES] = cw_key_vec.as_slice().try_into().unwrap();
 
         let ciphertext: Vec<u8> = plaintext
             .iter()
@@ -199,6 +203,7 @@ impl OtpTape {
 
         zeroize_bytes(&mut pad);
         zeroize_bytes(&mut cw_key_vec);
+        zeroize_bytes(&mut cw_key);
 
         Ok(OtpFrame {
             seq,
