@@ -175,6 +175,7 @@ impl NodeState {
     }
 
     fn handle_public(&mut self, req: PublicWireMessage) -> (PublicWireMessage, Option<GossipOutbox>) {
+        let is_client_submit = matches!(req, PublicWireMessage::SubmitCell(_));
         match req {
             PublicWireMessage::StatusReq => (
                 PublicWireMessage::StatusResp {
@@ -193,8 +194,12 @@ impl NodeState {
                 if self.lattice.is_finalized(&cid) {
                     return (
                         PublicWireMessage::SubmitAck {
-                            accepted: true,
-                            reason: "already finalized".into(),
+                            accepted: !is_client_submit,
+                            reason: if is_client_submit {
+                                "DuplicateCell (already finalized / replay rejected)".into()
+                            } else {
+                                "already finalized".into()
+                            },
                             attestation: None,
                         },
                         None,
