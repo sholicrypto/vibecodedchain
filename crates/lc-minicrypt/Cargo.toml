@@ -1,0 +1,8 @@
+[package]
+name = "lc-minicrypt"
+version.workspace = true
+edition.workspace = true
+description = "Pillar 1: Pure Minicrypt — zero-dependency Keccak/SHAKE256, Goldilocks NTT, WOTS+ Ratchet, SPHINCS+, and Pure-Hash DEEP-FRI ZK-STARK"
+
+[dependencies]
+# ZERO external dependencies — 100% from-scratch non-algebraic Minicrypt.

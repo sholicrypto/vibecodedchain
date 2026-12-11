@@ -1,0 +1,10 @@
+[package]
+name = "lc-spacetime"
+version.workspace = true
+edition.workspace = true
+description = "Pillar 3: Spacetime Unconditionality — BGW IT-MPC over OTP, Relativistic Light-Cone Commitments, and Decentralized Quantum Money Vault"
+
+[dependencies]
+lc-minicrypt = { path = "../lc-minicrypt" }
+lc-quantum = { path = "../lc-quantum" }
+# ZERO external dependencies.

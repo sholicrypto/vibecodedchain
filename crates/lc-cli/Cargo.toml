@@ -1,0 +1,17 @@
+[package]
+name = "lc-cli"
+version.workspace = true
+edition.workspace = true
+description = "Vibecoded Chain CLI — Autonomous P2P Console, Quarantined Physics Lab, 12-Attack Red-Team Suite, and Benchmarks"
+
+[[bin]]
+name = "vibecoded-chain"
+path = "src/main.rs"
+
+[dependencies]
+lc-minicrypt = { path = "../lc-minicrypt" }
+lc-quantum = { path = "../lc-quantum" }
+lc-spacetime = { path = "../lc-spacetime" }
+lc-lattice = { path = "../lc-lattice" }
+lc-wire = { path = "../lc-wire" }
+# ZERO external dependencies.

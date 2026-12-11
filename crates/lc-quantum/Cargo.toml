@@ -1,0 +1,9 @@
+[package]
+name = "lc-quantum"
+version.workspace = true
+edition.workspace = true
+description = "Pillar 2: Physics of Non-Clonability — DI-QKD (CHSH Bell test), strict One-Time Pad + Carter-Wegman MAC, and Unclonable Quantum Money"
+
+[dependencies]
+lc-minicrypt = { path = "../lc-minicrypt" }
+# ZERO external dependencies.

@@ -1,0 +1,12 @@
+[package]
+name = "lc-wire"
+version.workspace = true
+edition.workspace = true
+description = "Vibecoded Chain pure-binary wire codec, on-disk zero-wiping OTP/Continuum store, and real TCP OTP+Carter-Wegman P2P node"
+
+[dependencies]
+lc-minicrypt = { path = "../lc-minicrypt" }
+lc-quantum = { path = "../lc-quantum" }
+lc-spacetime = { path = "../lc-spacetime" }
+lc-lattice = { path = "../lc-lattice" }
+# ZERO external dependencies.

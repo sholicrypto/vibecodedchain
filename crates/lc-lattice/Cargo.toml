@@ -1,0 +1,11 @@
+[package]
+name = "lc-lattice"
+version.workspace = true
+edition.workspace = true
+description = "AI-Native Causal Light-Cone Lattice — zero legacy blockchain standards (no blocks, no UTXO/EVM, no PoW/PoS, no TLS/libp2p)"
+
+[dependencies]
+lc-minicrypt = { path = "../lc-minicrypt" }
+lc-quantum = { path = "../lc-quantum" }
+lc-spacetime = { path = "../lc-spacetime" }
+# ZERO external dependencies.

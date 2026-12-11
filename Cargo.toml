@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lc-minicrypt",
+    "crates/lc-quantum",
+    "crates/lc-spacetime",
+    "crates/lc-lattice",
+    "crates/lc-wire",
+    "crates/lc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Vibecoded Chain — AI-native post-algebraic, quantum-physical & relativistic causal light-cone ledger"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

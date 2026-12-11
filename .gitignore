@@ -1,0 +1,7 @@
+/target/
+/.vibecoded-data/
+*.vcpad
+*.vckey
+*.vclog
+*.vcsec
+.DS_Store
