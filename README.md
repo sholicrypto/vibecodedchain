@@ -1,14 +1,17 @@
 # Vibecoded Chain
 
-> **Early WIP — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software)**
+> **Early WIP (`v0.4`, experimental & unaudited) — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software)**
 
-### What Makes This Different (In Plain English)
+### Why This Exists (In Plain English)
+
+In legacy blockchains, a thief looks for a lockpick to break a mathematical lock (elliptic curves, RSA, browser wallets). Here, **there is nothing to steal and nothing to decrypt** — old signing keys have already self-destructed, any compromised node below quorum holds a useless random shard (**0 bits**), and secret peer channels carry pure random noise.
+
+Instead of ERC-20 tokens stored inside a Solidity table behind an elliptic-curve lock, **Vibecoded Chain uses Post-Quantum Notes** — independent `SHA3-512` bearer "bills" verified directly in the core: when spent, a note's unique nullifier is crossed out forever and a fresh note is issued to the recipient, with zero Solidity and zero elliptic curves.
 
 - **Zero external libraries:** 100% pure Rust standard library — zero supply-chain dependencies.
-- **No legacy crypto:** zero elliptic curves, RSA, lattices, TLS, browser wallets, seed phrases, or gas fees.
+- **No legacy crypto or browser surface:** zero elliptic curves, RSA, lattices, TLS, HTTP, browser wallets, seed phrases, or gas fees.
 - **Self-destructing one-time keys:** every signing key burns after a single action — stealing an old key gives an attacker nothing.
-- **Post-quantum notes instead of ERC-20 tokens:** hash-based bearer notes with built-in double-spend protection right in the core, no smart-contract exploits.
-- **Shattered secrets (0 bits if hacked):** sensitive secrets are split across independent nodes over single-use One-Time Pads — compromising servers below quorum yields strictly **0 bits** even to infinite compute.
+- **Shattered secrets (0 bits below quorum):** sensitive secrets are split across independent nodes over single-use One-Time Pads — compromising nodes below quorum yields strictly **0 bits** even to infinite compute.
 
 ---
 
