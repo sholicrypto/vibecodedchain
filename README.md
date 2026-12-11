@@ -1,6 +1,6 @@
 # Vibecoded Chain
 
-> **Early WIP ([`v0.5.1`](CHANGELOG.md), experimental & unaudited) — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** and **Claude Mythos** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software)**
+> **Early WIP ([`v0.5.1`](CHANGELOG.md), experimental & unaudited) — actively expanding.** Just vibecoding a post-quantum chain from scratch with **Google Neon** and **Claude Mythos** based on my very specific view of reality. **Telegram: [@sholi_software](https://t.me/sholi_software) · X: [@vibecoded_chain](https://x.com/vibecoded_chain)**
 >
 > **Disclaimer:** **No token exists and none has been created — this is just code on GitHub.**
 
@@ -127,4 +127,4 @@ This is an experimental, unaudited `v0.5.1` prototype — **do not store real va
 
 ---
 
-**Follow development:** [@sholi_software](https://t.me/sholi_software)
+**Follow development:** Telegram [@sholi_software](https://t.me/sholi_software) · X [@vibecoded_chain](https://x.com/vibecoded_chain)
